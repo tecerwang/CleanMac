@@ -29,6 +29,7 @@ struct OverviewChecks {
         precondition(attribution.finding(for: record("/Applications/Fixture.app/Contents/Info.plist")).evidence.contains { $0.kind == "application_bundle" })
         precondition(attribution.finding(for: record("/System/Library/test")).disposition == "retain")
         precondition(!OverviewAttribution.reviewableCachePath(home + "/Library/Caches/com.apple.Safari/data", home: home))
+        precondition(!OverviewAttribution.reviewableCachePath(home + "/Library/Caches/wyq.CleanMac", home: home))
         precondition(!OverviewAttribution.reviewableCachePath(cachePath + "/nested", home: home))
         precondition(!UsageEvidenceCollector.contains("/Applications/Fixture.app", "/Applications/Fixture.app2/data"))
 
@@ -37,10 +38,23 @@ struct OverviewChecks {
         let runtime = RuntimeEvidence(openFiles: files, querySucceeded: true)
         let active = OverviewAttribution(manifest: manifest(runtime: runtime)).finding(for: record(cachePath, directory: true))
         precondition(active.disposition == "retain" && active.evidence.contains { $0.pid == 123 })
+        let backing = "/System/Volumes/Data" + cachePath
+        precondition(UsageEvidenceCollector.overlaps(cachePath, backing + "/worker"))
+        precondition(!UsageEvidenceCollector.overlaps(cachePath, backing + "2/worker"))
+        let onData = RuntimeEvidence(openFiles: [OpenFileEvidence(pid: 789, command: "test", path: backing + "/db")],
+                                     querySucceeded: true)
+        let inUse = OverviewAttribution(manifest: manifest(runtime: onData)).finding(for: record(cachePath, directory: true))
+        precondition(inUse.disposition == "retain" && inUse.evidence.contains { $0.pid == 789 })
         let configured = OverviewAttribution(manifest: manifest(services: [service]))
             .finding(for: record(home + "/Library/Caches/com.fixture.worker/output.log"))
         precondition(configured.disposition == "retain")
         precondition(configured.evidence.contains { $0.kind == "service_configuration" && $0.sourcePath == service.plistPath })
+        let descendantService = ServiceEvidence(label: service.label, plistPath: service.plistPath,
+            executable: service.executable, referencedPaths: [backing + "/nested/worker.log"])
+        let containingCache = OverviewAttribution(manifest: manifest(services: [descendantService]))
+            .finding(for: record(cachePath, directory: true))
+        precondition(containingCache.disposition == "retain")
+        precondition(containingCache.evidence.contains { $0.kind == "service_configuration" && $0.sourcePath == service.plistPath })
         print("PASS ownership: exact boundaries / unknown retention / service references / active process / no overlapping proposals")
 
         let rootPaths = ["/Users/example", "/Users/example/子目录/深层", "/Users/example-neighbor", "/opt"]
@@ -75,6 +89,9 @@ struct OverviewChecks {
         let payload = nested.appendingPathComponent("payload.bin")
         try Data("one".utf8).write(to: payload)
         let fingerprint = try OverviewReportEngine.fingerprint(fixture.appendingPathComponent("tree").path)
+        let encodedFingerprint = try OverviewReportEngine.encoder().encode(fingerprint)
+        let reopenedFingerprint = try OverviewReportEngine.decoder().decode(FileFingerprint.self, from: encodedFingerprint)
+        precondition(reopenedFingerprint.matches(fingerprint))
         try Data("changed subtree".utf8).write(to: payload)
         let modified = try OverviewReportEngine.fingerprint(fixture.appendingPathComponent("tree").path)
         precondition(fingerprint.treeDigest != nil && fingerprint != modified)
@@ -120,11 +137,12 @@ struct OverviewChecks {
         let skillURL = URL(fileURLWithPath: fm.currentDirectoryPath)
             .appendingPathComponent("CleanMac/Resources/Skills/cleanmac-disk-analysis/SKILL.md")
         let refresh = DiskRefreshCompletion(refreshedRoot: root + "/nested", finishedAt: Date(timeIntervalSince1970: 2000))
-        let scoped = AgentAnalysisHandoffBuilder.scopedCache(cache, refresh: refresh)
+        let scoped = try AgentAnalysisHandoffBuilder.scopedCache(cache, refresh: refresh)
         precondition(scoped.directoryChildren.count == 1 && scoped.directoryChildren[root + "/nested"] != nil)
         precondition(scoped.directorySizes[root] == nil && scoped.directoryChildren[root + "/empty"] == nil)
         let fullRefresh = DiskRefreshCompletion(refreshedRoot: nil)
-        precondition(AgentAnalysisHandoffBuilder.scopedCache(cache, refresh: fullRefresh).directoryChildren.count == cache.directoryChildren.count)
+        let all = try AgentAnalysisHandoffBuilder.scopedCache(cache, refresh: fullRefresh)
+        precondition(all.directoryChildren.count == cache.directoryChildren.count)
         print("PASS refreshed subtree scope excludes unrelated cached directories")
         for lifetime in OverviewLifetime.allCases {
             let artifact = try engine.generate(cache: cache, lifetime: lifetime,
@@ -154,6 +172,18 @@ struct OverviewChecks {
             precondition(analyzed.preview.contains { $0.path == quoted })
             let pointer = try OverviewReportEngine.decoder().decode(String.self, from: Data(contentsOf: artifact.directory.appendingPathComponent("latest-analysis.json")))
             precondition(fm.fileExists(atPath: artifact.directory.appendingPathComponent(pointer + "/findings.jsonl").path))
+            let restored = try engine.restoreAnalysis(reopened, token: ScanToken())
+            precondition(restored.analysis?.recordCount == 5 && restored.preview.map(\.path) == analyzed.preview.map(\.path))
+            // V1 packages created before preview.json are restored by streaming findings.
+            try fm.removeItem(at: artifact.directory.appendingPathComponent(pointer + "/preview.json"))
+            let legacy = try engine.restoreAnalysis(reopened, token: ScanToken())
+            precondition(legacy.analysis?.recordCount == 5 && Set(legacy.preview.map(\.path)) == Set(analyzed.preview.map(\.path)))
+            _ = try engine.analyze(reopened, token: ScanToken(), reuseIdentical: true, progress: { _ in })
+            let reusablePointer = try Data(contentsOf: artifact.directory.appendingPathComponent("latest-analysis.json"))
+            _ = try engine.analyze(reopened, token: ScanToken(), reuseIdentical: true, progress: { _ in })
+            let reusedPointer = try Data(contentsOf: artifact.directory.appendingPathComponent("latest-analysis.json"))
+            precondition(reusedPointer == reusablePointer)
+            try JSONEncoder().encode(pointer).write(to: artifact.directory.appendingPathComponent("latest-analysis.json"), options: .atomic)
             let cancelled = ScanToken()
             cancelled.cancel()
             do {

@@ -214,6 +214,7 @@ struct ScanPublicationChecks {
     static func checkDirectoryRefresh(_ result: ScanResult, at url: URL) async throws {
         let snapshot = result.directorySnapshot!
         let model = try await seededModel(at: url, result: result, directoryResult: snapshot)
+        let beforeRefresh = try Data(contentsOf: url)
         let events = PublicationEvents(model)
         let heartbeat = MainActorHeartbeat()
         heartbeat.start()
@@ -224,12 +225,17 @@ struct ScanPublicationChecks {
         require(model.directoryWarnings[fixtureRoot + "-neighbor"] == "keep neighbor", "Refresh removed a neighboring path with the same prefix")
         require(model.directorySizes[fixtureRoot + "/obsolete"] == nil && model.directoryWarnings[fixtureRoot + "/obsolete"] == nil
             && model.children(for: fixtureRoot + "/obsolete").isEmpty, "Refresh retained a stale subtree")
-        require(model.directoryWarnings.count == snapshot.childrenByPath.count + 2, "Refresh warnings missing")
+        require(model.directoryWarnings.count == 3 && model.directoryWarning(for: fixtureRoot) != nil,
+            "Refresh warning missing or copied to unrelated child paths")
         require(events.warningUpdates == 1 && events.sizeUpdates == 1 && events.rowUpdates == 1, "Refresh issued per-directory publications")
         require(events.completions == 1 && model.completedDiskRefresh?.refreshedRoot == fixtureRoot, "Wrong refresh completion scope")
         require(model.result?.entryCount == 7, "Directory refresh overwrote full-scan summary")
         require(heartbeat.maximumGap < 1, "Refresh blocked main actor")
         let before = try Data(contentsOf: url)
+        require(before == beforeRefresh, "Subtree refresh rewrote the whole base snapshot")
+        let restored = try await ScanCacheStore(url: url).load()!
+        require(restored.directoryChildren[fixtureRoot]?.count == snapshot.childrenByPath[fixtureRoot]?.count,
+            "Subtree patch did not restore")
         let oldCompletion = model.completedDiskRefresh
         let oldUpdates = events.warningUpdates
         var requested = false
@@ -250,6 +256,89 @@ struct ScanPublicationChecks {
         print("PASS large directory refresh: one publication, unrelated roots retained, cancellation during old-subtree removal preserves previous cache/handoff")
     }
 
+    static func checkAncestorRefreshAndCacheReplay(in directory: URL) async throws {
+        let parent = "/Users/CleanMac-fixture"
+        let child = parent + "/child"
+        let leaf = child + "/data.bin"
+        let other = parent + "/other"
+        var initial = summary(count: 7)
+        let diskItem = DiskItem(id: leaf, name: "data.bin", absolutePath: leaf, path: leaf, size: 10, sizeText: "10",
+            source: "test", evidence: "", kind: .file, isResidue: false, isHidden: false,
+            identity: CleanupFileIdentity.capture(at: directory.path))
+        initial.largestFiles = [diskItem]
+        let seed = PersistedScanCache(result: initial,
+            directoryChildren: [parent: [entry(child, size: 10), entry(other, size: 20)],
+                child: [entry(leaf, directory: false, size: 10)], other: []],
+            directorySizes: [parent: 30, child: 10, other: 20], directoryWarnings: [:],
+            libraryItems: [], librarySource: nil, expandedDirectories: [parent])
+        let url = directory.appendingPathComponent("subtree-replay.plist")
+        let store = ScanCacheStore(url: url)
+        // Write a v1 cache that predates the generation/diagnostics fields.
+        try PropertyListEncoder().encode(seed).write(to: url)
+        let baseBytes = try Data(contentsOf: url)
+        let model = ScannerViewModel(cacheStore: store, observeVolumes: false, directoryOperation: { _, _, _ in
+            DirectoryScanResult(rootSize: 50, childrenByPath: [child: [entry(leaf, directory: false, size: 50)]],
+                sizesByPath: [child: 50], scannedEntryCount: 1)
+        })
+        try await waitUntilIdle(model)
+        guard let review = model.diskItemPlan(diskItem) else { fatalError("Missing disk item review") }
+        require(model.isCurrentReview(review), "Disk item review was confused with smart cleanup")
+        model.refreshDirectory(child)
+        try await waitUntilIdle(model)
+        require(!model.isCurrentReview(review), "Disk item review survived a refresh")
+        require(model.children(for: parent).first?.path == child && model.children(for: parent).first?.size == 50,
+            "Updated child row not refreshed or sorted in the parent")
+        require(model.directorySize(for: parent) == 70, "Parent aggregate did not incorporate the subtree delta")
+        require(model.progress.scannedEntries == 1, "Refresh progress ignored actual scanned entries")
+        try await store.saveLibraries(source: "npm", results: ["npm": []],
+            diagnostics: ["npm": LibraryScanDiagnostics(unreadableCount: 2, discoveryLimited: true)])
+        let fresh = try await ScanCacheStore(url: url).load()!
+        require(fresh.directorySizes[parent] == 70 && fresh.directoryChildren[parent]?.first?.size == 50,
+            "Reopening did not restore the exact refreshed ancestor values")
+        require(fresh.libraryResults?["npm"]?.isEmpty == true
+            && fresh.libraryDiagnostics?["npm"]?.unreadableCount == 2, "Library sidecar missing after reopen")
+        let unchanged = try Data(contentsOf: url)
+        require(unchanged == baseBytes, "Subtree and library changes modified the old v1 base")
+        await model.invalidateMovedPaths([leaf])
+        require(model.children(for: child).isEmpty && model.directorySize(for: parent) == 20,
+            "A successful move did not invalidate the file and ancestor sizes")
+        let invalidated = try await ScanCacheStore(url: url).load()!
+        require(invalidated.directoryChildren[child]?.isEmpty == true && invalidated.directorySizes[parent] == 20,
+            "Cleanup invalidation did not survive cache reopen")
+        try await store.save(seed)
+        let replaced = try await ScanCacheStore(url: url).load()!
+        require(replaced.directorySizes[parent] == 30, "Old patches replayed over a newly saved base")
+        print("PASS legacy cache, subtree/ancestor patch replay, isolated library commit, move invalidation and new generation")
+    }
+
+    nonisolated static func checkDirectoryTraversal(in directory: URL) async throws {
+        let root = directory.appendingPathComponent("traversal")
+        let child = root.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        try Data(repeating: 0, count: 23).write(to: child.appendingPathComponent("file.bin"))
+        let alias = root.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: child)
+        let result = await DirectoryScanner().scanDirectory(at: root, retainTree: true)
+        require(result.rootWasRead == true && result.rootSize == 23 && result.scannedEntryCount == 3,
+            "Directory scan failed to roll up actual bytes or double counted a symbolic link")
+        let identity = ScanDirectoryIdentities()
+        guard case .accepted(let initial) = identity.claim(child) else { fatalError("Directory identity unavailable") }
+        if case .duplicate = identity.claim(alias) {} else { fatalError("Directory alias was not deduplicated") }
+        let fakeParent = QueueItem(url: root, root: root.path, device: ~initial.device, dataDevice: nil)
+        if case .outsideVolume = identity.claim(child, under: fakeParent) {} else { fatalError("Scan crossed a volume boundary") }
+        let unreadable = await DirectoryScanner().scanDirectory(at: root.appendingPathComponent("missing"))
+        require(unreadable.rootWasRead == false, "A missing root was treated as an empty successful scan")
+        let home = "/Users/CleanMac-fixture"
+        let installed = Set(["com.example.active"])
+        require(DiskScanner.residueEvidence(for: URL(fileURLWithPath: home + "/Library/Caches/com.example.active/Database"),
+            installedIDs: installed, homePath: home) == nil, "Installed app data was marked as leftover")
+        require(DiskScanner.residueEvidence(for: URL(fileURLWithPath: home + "/Library/Caches/com.example.active"),
+            installedIDs: installed, homePath: home) == nil, "Installed bundle root was marked as leftover")
+        require(DiskScanner.residueEvidence(for: URL(fileURLWithPath: home + "/Library/Caches/com.example.unknown"),
+            installedIDs: installed, homePath: home) != nil, "An unmatched bundle ID disappeared from review")
+        print("PASS asynchronous directory workers, volume/identity boundary, exact counts and installed-app residue rules")
+    }
+
     static func main() async throws {
         // A main-actor regression must also time out if that actor is completely
         // blocked; its own async timeout could otherwise never run.
@@ -262,6 +351,8 @@ struct ScanPublicationChecks {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CleanMac-publication-checks-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         print("Validation files retained (isolated caches only): \(directory.path)")
+        try await checkDirectoryTraversal(in: directory)
+        try await checkAncestorRefreshAndCacheReplay(in: directory)
         let result = await Task.detached { fixture(directoryCount: count) }.value
         let baseline = PreparedScanPublication(summary: nil, children: [:], sizes: [:], warnings: [:], expanded: [], rows: [])
         try await Task.detached {

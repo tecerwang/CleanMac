@@ -39,6 +39,8 @@ nonisolated struct OverviewManifest: Codable, Sendable {
     let applications: [InstalledApp]
     let services: [ServiceEvidence]
     let runtime: RuntimeEvidence
+    var refreshedRoot: String? = nil
+    var refreshedAt: Date? = nil
 }
 
 nonisolated struct OverviewRecord: Codable, Sendable {
@@ -62,6 +64,14 @@ nonisolated struct FileFingerprint: Codable, Sendable, Equatable {
     let size: Int64
     let modifiedAt: Date
     var treeDigest: String? = nil
+    // Keep the full timestamp alongside the v1 human-readable ISO 8601 value.
+    var modificationTime: TimeInterval? = nil
+
+    func matches(_ current: Self) -> Bool {
+        device == current.device && inode == current.inode && size == current.size && treeDigest == current.treeDigest
+            && (modificationTime ?? modifiedAt.timeIntervalSinceReferenceDate)
+                == (current.modificationTime ?? current.modifiedAt.timeIntervalSinceReferenceDate)
+    }
 }
 
 nonisolated struct OverviewFinding: Codable, Identifiable, Sendable {
@@ -73,7 +83,7 @@ nonisolated struct OverviewFinding: Codable, Identifiable, Sendable {
     /// retain / unknown / review: never an authorization to delete.
     let disposition: String
     let reason: String
-    let fingerprint: FileFingerprint?
+    var fingerprint: FileFingerprint?
 }
 
 nonisolated struct OverviewAnalysis: Codable, Sendable {
@@ -85,6 +95,7 @@ nonisolated struct OverviewAnalysis: Codable, Sendable {
     let reviewCount: Int
     let retainedCount: Int
     let warnings: [String]
+    var findingsDigest: String? = nil
 }
 
 nonisolated struct OverviewArtifact: Identifiable, Sendable {

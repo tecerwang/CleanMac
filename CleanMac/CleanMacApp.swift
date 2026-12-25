@@ -9,10 +9,14 @@ import SwiftUI
 
 @main
 struct CleanMacApp: App {
+    @StateObject private var scanner = ScannerViewModel()
+    @StateObject private var reports = OverviewReportViewModel()
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(model: scanner, reports: reports)
         }
-        .defaultSize(width: 1_050, height: 700)
+        .defaultSize(width: 1_180, height: 760)
+        .commands { CleanMacCommands() }
     }
 }

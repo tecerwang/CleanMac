@@ -25,7 +25,7 @@ nonisolated struct UsageEvidenceCollector {
                         // never flags, non-path values or environment contents.
                         let argumentPaths = Array((plist["ProgramArguments"] as? [String] ?? []).dropFirst())
                             .filter { $0.hasPrefix("/") }
-                        let references = (["WorkingDirectory", "StandardOutPath", "StandardErrorPath"].compactMap { plist[$0] as? String } + argumentPaths)
+                        let references = (["WorkingDirectory", "StandardInPath", "StandardOutPath", "StandardErrorPath", "RootDirectory"].compactMap { plist[$0] as? String } + argumentPaths)
                             .filter { $0.hasPrefix("/") }.map(Self.normalized)
                         items.append(ServiceEvidence(label: label, plistPath: Self.normalized(file.path),
                             executable: program.flatMap { $0.hasPrefix("/") ? Self.normalized($0) : nil }, referencedPaths: references))
@@ -120,4 +120,18 @@ nonisolated struct UsageEvidenceCollector {
 
     static func normalized(_ path: String) -> String { URL(fileURLWithPath: path).standardizedFileURL.path }
     static func contains(_ root: String, _ path: String) -> Bool { root == path || path.hasPrefix(root == "/" ? "/" : root + "/") }
+
+    /// 进程和服务可能报告同一用户文件的 APFS 数据卷路径。只用于使用状态匹配。
+    static func comparisonPath(_ path: String) -> String {
+        let path = path.lowercased()
+        let backing = "/system/volumes/data"
+        if path.hasPrefix(backing + "/users/") { return String(path.dropFirst(backing.count)) }
+        return path
+    }
+
+    static func overlaps(_ first: String, _ second: String) -> Bool {
+        let first = comparisonPath(first)
+        let second = comparisonPath(second)
+        return contains(first, second) || contains(second, first)
+    }
 }

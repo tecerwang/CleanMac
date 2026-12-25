@@ -1,25 +1,32 @@
 import Foundation
+import Darwin
 
 /// 磁盘卷信息：总量 / 已用 / 可用。
 nonisolated struct VolumeScanner {
     private let fileManager = FileManager.default
 
     func volumes() -> [VolumeInfo] {
-        var urls: [URL] = [URL(fileURLWithPath: "/")]
-        if let mounted = try? fileManager.contentsOfDirectory(at: URL(fileURLWithPath: "/Volumes"), includingPropertiesForKeys: nil, options: []) {
-            urls += mounted
-        }
+        let keys: [URLResourceKey] = [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeNameKey]
+        let root = URL(fileURLWithPath: "/", isDirectory: true)
+        let mounted = fileManager.mountedVolumeURLs(includingResourceValuesForKeys: keys,
+            options: [.skipHiddenVolumes]) ?? []
         var result: [VolumeInfo] = []
-        var seen = Set<String>()
-        for url in urls {
-            guard let values = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey, .volumeNameKey, .isVolumeKey]) else { continue }
-            guard values.isVolume == true, let total = values.volumeTotalCapacity, total > 0 else { continue }
-            guard seen.insert(url.standardizedFileURL.path).inserted else { continue }
-            let available = Int64(values.volumeAvailableCapacityForImportantUsage ?? 0)
-            let used = max(Int64(0), Int64(total) - available)
-            let name = values.volumeName ?? (url.path == "/" ? FileManager.default.displayName(atPath: "/") : url.lastPathComponent)
-            result.append(VolumeInfo(id: url.path, name: name, path: url.path, total: Int64(total), used: used, free: available))
+        var seen = Set<dev_t>()
+        for url in [root] + mounted {
+            let path = url.standardizedFileURL.path
+            if path.hasPrefix("/System/Volumes/") { continue }
+            var metadata = stat()
+            guard path.withCString({ fstatat(AT_FDCWD, $0, &metadata, 0) }) == 0,
+                  !seen.contains(metadata.st_dev),
+                  let values = try? url.resourceValues(forKeys: Set(keys)),
+                  let total = values.volumeTotalCapacity, total > 0,
+                  let free = values.volumeAvailableCapacity else { continue }
+            seen.insert(metadata.st_dev)
+            let available = Int64(max(0, min(total, free)))
+            let used = Int64(total) - available
+            let name = values.volumeName ?? (path == "/" ? fileManager.displayName(atPath: path) : url.lastPathComponent)
+            result.append(VolumeInfo(id: path, name: name, path: path, total: Int64(total), used: used, free: available))
         }
-        return result.sorted { $0.path == "/" ? true : ($0.path < $1.path) }
+        return result.sorted { $0.path < $1.path }
     }
 }

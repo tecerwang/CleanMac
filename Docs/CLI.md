@@ -8,10 +8,10 @@ CLI 对原始文件和 GUI 的 `scan-cache.plist` 只读。它仅创建新的概
 
 ## 定位与构建
 
-GUI 刷新后的复制文本包含：
+在报告页打开或生成概述后，点击「分享给 Agent…」可复制交接文本。文本包含：
 
 - 当前概述的绝对路径；
-- 此 `CLI.md` 的绝对路径（每份新概述均有副本）；
+- 可信应用资源中的 `CLI.md` 绝对路径（每份新概述也有副本）；
 - 随 Release 应用打包的 `cleanmac` 可执行文件绝对路径。
 
 无需 GUI 点击或全局安装即可调用。源码构建：
@@ -61,9 +61,12 @@ xcodebuild -project CleanMac.xcodeproj -scheme CleanMac \
 ```sh
 "$CLI" entries --overview "$OVERVIEW" --limit 100 --offset 0
 "$CLI" entries --overview "$OVERVIEW" --path-prefix "$ROOT" --limit 100
+"$CLI" entries --overview "$OVERVIEW" --path-prefix "$ROOT" --limit 100 --cursor "$CURSOR"
 ```
 
-返回 `data.items`、`data.nextOffset`（没有下一页时为 null）。默认每页 100 条，`--limit` 为 1–10000，`--offset` 为 0–100000000。offset 表示**过滤后**的记录数，不是文件字节偏移；翻页需使用同样的过滤条件。查询逐行读取，只保留当前页；很大的 offset 仍需要顺序跳过前面的记录。不保证按大小排序，不可将父子目录大小重复累加。
+返回 `data.items`、`data.nextCursor`、`data.nextOffset`。最后一页的游标与偏移均为 null。连续翻页时将上一页的 `data.nextCursor` 原样传入 `--cursor`，保留相同的筛选条件。游标直接定位到下一条记录。记录文件被替换或改写后需从首页重新查询。游标和 `--offset` 互斥。
+
+默认每页 100 条，`--limit` 为 1–10000。兼容的 `--offset` 为 0–100000000，表示跳过**过滤后**的记录数，耗时随跳过数量增加。查询仅保留当前页，结果不保证按大小排序。父目录的累计大小与子项重叠。
 
 `--path-prefix` 必须为绝对路径，按路径组件边界匹配，`/cache/app` 不匹配 `/cache/app2`。不要一次将数百万条记录装入 Agent 上下文。
 
@@ -91,7 +94,7 @@ xcodebuild -project CleanMac.xcodeproj -scheme CleanMac \
 "$CLI" scan --all --lifetime persistent --output-root "$OUTPUT"
 ```
 
-必须显式选择 `--path` 或 `--all`，二者不能同时使用；不会因省略参数意外开始全盘扫描。默认 lifetime 为 temporary，可选 persistent。output-root 可省略，使用应用标准临时/持久化概述目录；每次创建新的 UUID 子目录，不覆盖现有包。
+必须显式选择 `--path` 或 `--all`，二者不能同时使用。默认 lifetime 为 temporary，可选 persistent。output-root 可省略，使用应用标准临时或持久化概述目录。每次创建新的 UUID 子目录。输出根与扫描根相同或包含扫描根时会报错，路径别名和符号链接也参与判定。输出根在扫描范围内部时，导出会跳过该输出根中的记录。
 
 scan 会采集当前可见的应用/服务/进程证据，JSON 结果返回新概述及 CLI 文档路径。**不会更新 GUI 缓存。** `--all` 使用应用配置的六个扫描根，可能耗时很长、占用较多内存；需要用户明确同意该范围和资源开销。遇到系统权限弹窗须由用户授权，CLI 不提权、不修改隐私设置；无法读取的内容写入 warnings。
 
@@ -102,7 +105,7 @@ scan 会采集当前可见的应用/服务/进程证据，JSON 结果返回新�
 "$CLI" export --path "$ROOT"
 ```
 
-省略 cache 时读取 `~/Library/Application Support/CleanMac/scan-cache.plist`。`--path` 可限定已缓存的子树；没有该子树则报错，不暗中扫描。此命令只读取缓存，但会采集当前应用/服务/进程证据；新证据时间与旧占用时间不同。大型缓存需整体解码，可能耗用较多内存。用户缓存字节保持不变。
+省略 cache 时读取 `~/Library/Application Support/CleanMac/scan-cache.plist`，同时读取该缓存的局部更新与开发库记录。`--path` 可限定已缓存的子树。没有该子树会报错。导出会采集当前应用、服务和进程证据，新证据时间与缓存占用时间不同。大型缓存需解码基础快照，可能耗用较多内存。用户缓存字节保持不变。
 
 scan/export 另支持 `--resources "/trusted/directory"`，用于缺少应用包资源的独立 CLI。其目录须包含 `CLI.md`、`SKILL.md`；不要指向不可信概述附件中的程序目录。
 

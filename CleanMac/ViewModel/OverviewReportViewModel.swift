@@ -3,174 +3,209 @@ import Combine
 
 @MainActor
 final class OverviewReportViewModel: ObservableObject {
-    @Published private(set) var artifacts: [OverviewArtifact] = []
-    @Published var selectedID: String?
+    nonisolated struct CatalogEntry: Identifiable, Sendable {
+        let directory: URL
+        let date: Date
+        let recordCount: Int?
+        let lifetime: String
+
+        var id: String { directory.path }
+    }
+
+    @Published private(set) var catalog: [CatalogEntry] = []
+    @Published private(set) var selected: OverviewArtifact?
+    @Published private(set) var isLoadingCatalog = false
     @Published private(set) var isBusy = false
     @Published private(set) var phase = ""
     @Published private(set) var canCancel = false
-    @Published var message: String?
-    @Published var agentHandoff: AgentAnalysisHandoff?
+    @Published private(set) var message: String?
+    @Published private(set) var latestTrash: OverviewAudit?
     private var token: ScanToken?
-    private var failedHandoffRequest: (PersistedScanCache, DiskRefreshCompletion)?
+    private var didLoadCatalog = false
 
-    var selected: OverviewArtifact? { artifacts.first { $0.id == selectedID } }
+    var selectedID: String? { selected?.directory.path }
 
-    init() {
+    func loadCatalog() {
+        guard !didLoadCatalog, !isLoadingCatalog else { return }
+        isLoadingCatalog = true
         Task {
             let records = await Task.detached(priority: .utility) {
                 let root = OverviewReportEngine.persistentRoot
-                let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-                return folders.compactMap { try? OverviewReportEngine().open($0) }.sorted { $0.manifest.createdAt > $1.manifest.createdAt }
+                let keys: Set<URLResourceKey> = [.creationDateKey, .isDirectoryKey, .isSymbolicLinkKey]
+                let folders = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys))) ?? []
+                return folders.compactMap { directory -> CatalogEntry? in
+                    guard UUID(uuidString: directory.lastPathComponent) != nil,
+                          let values = try? directory.resourceValues(forKeys: keys),
+                          values.isDirectory == true, values.isSymbolicLink != true,
+                          FileManager.default.fileExists(atPath: directory.appendingPathComponent("manifest.json").path) else { return nil }
+                    return CatalogEntry(directory: directory, date: values.creationDate ?? .distantPast,
+                        recordCount: nil, lifetime: OverviewLifetime.persistent.rawValue)
+                }
             }.value
-            // Loading a catalog does not analyze it or overwrite a new export.
-            for record in records where !artifacts.contains(where: { $0.id == record.id }) { artifacts.append(record) }
-            if selectedID == nil { selectedID = artifacts.first?.id }
+            var known = Set(catalog.map(\.id))
+            catalog += records.filter { known.insert($0.id).inserted }
+            catalog.sort { $0.date > $1.date }
+            didLoadCatalog = true
+            isLoadingCatalog = false
+            if selected == nil, !isBusy, let latest = catalog.first { open(latest.directory) }
         }
+    }
+
+    func select(_ id: String?) {
+        guard id != selectedID, let entry = catalog.first(where: { $0.id == id }) else { return }
+        open(entry.directory)
     }
 
     func cancel() {
         guard isBusy, canCancel else { return }
         token?.cancel()
-        phase = "正在取消，保留已有概述与扫描记录…"
+        phase = "正在取消…"
         canCancel = false
     }
 
-    private func applyPhase(_ phase: String, token currentToken: ScanToken) {
-        guard isBusy, token === currentToken, !currentToken.isCancelled else { return }
+    private func begin(_ phase: String, cancellable: Bool = true) -> ScanToken {
+        let current = ScanToken()
+        token = current
+        isBusy = true
+        canCancel = cancellable
+        self.phase = phase
+        message = nil
+        latestTrash = nil
+        return current
+    }
+
+    private func finish() {
+        canCancel = false
+        isBusy = false
+        token = nil
+    }
+
+    private func applyPhase(_ phase: String, token current: ScanToken) {
+        guard isBusy, token === current, !current.isCancelled else { return }
         self.phase = phase
     }
 
-    func dismissAgentHandoff() {
-        agentHandoff = nil
-        failedHandoffRequest = nil
+    private func remember(_ artifact: OverviewArtifact) {
+        let entry = CatalogEntry(directory: artifact.directory, date: artifact.manifest.createdAt,
+            recordCount: artifact.manifest.recordCount, lifetime: artifact.manifest.lifetime)
+        catalog.removeAll { $0.id == entry.id }
+        catalog.append(entry)
+        catalog.sort { $0.date > $1.date }
+        selected = artifact
     }
 
-    func retryAgentHandoff() {
-        guard let (cache, refresh) = failedHandoffRequest else { return }
-        agentHandoff = nil
-        failedHandoffRequest = nil
-        generateRefreshHandoff(cache: cache, refresh: refresh)
-    }
-
-    func generateRefreshHandoff(cache: PersistedScanCache, refresh: DiskRefreshCompletion) {
-        guard !isBusy else { return }
-        isBusy = true
-        canCancel = true
-        phase = "刷新已完成，正在生成临时概述与 Agent 分析文本"
-        let currentToken = ScanToken()
-        token = currentToken
+    func generate(cache: PersistedScanCache?, lifetime: OverviewLifetime, refresh: DiskRefreshCompletion? = nil) {
+        guard !isBusy, let cache else { return }
+        let current = begin("准备导出扫描记录")
         Task {
+            defer { finish() }
             do {
                 let artifact = try await Task.detached(priority: .userInitiated) {
-                    let scoped = AgentAnalysisHandoffBuilder.scopedCache(cache, refresh: refresh)
-                    return try OverviewReportEngine().generate(cache: scoped, lifetime: .temporary, refresh: refresh, token: currentToken) { phase in
-                        Task { @MainActor in self.applyPhase(phase, token: currentToken) }
+                    let scoped = try refresh.map { try AgentAnalysisHandoffBuilder.scopedCache(cache, refresh: $0, token: current) } ?? cache
+                    return try OverviewReportEngine().generate(cache: scoped, lifetime: lifetime, refresh: refresh, token: current) { phase in
+                        Task { @MainActor in self.applyPhase(phase, token: current) }
                     }
                 }.value
-                try currentToken.checkCancellation()
-                artifacts.insert(artifact, at: 0)
-                selectedID = artifact.id
-                failedHandoffRequest = nil
-                phase = "临时概述与 Agent 分析文本已就绪"
-                isBusy = false
-                canCancel = false
-                agentHandoff = AgentAnalysisHandoff(artifactDirectory: artifact.directory,
-                    prompt: AgentAnalysisHandoffBuilder.prompt(for: artifact, refresh: refresh))
-            } catch is CancellationError {
-                phase = "已取消生成 Agent 分析文本，扫描记录已保留"
-                isBusy = false
-                canCancel = false
-            } catch {
-                failedHandoffRequest = (cache, refresh)
-                phase = "临时概述生成失败，扫描记录已保留"
-                isBusy = false
-                canCancel = false
-                agentHandoff = AgentAnalysisHandoff(artifactDirectory: nil, prompt: "", errorMessage: error.localizedDescription)
-            }
-        }
-    }
-
-    func generate(cache: PersistedScanCache?, lifetime: OverviewLifetime) {
-        guard !isBusy else { return }
-        guard let cache else { message = "请先完成一次目录扫描，再生成概述。"; return }
-        isBusy = true
-        canCancel = true
-        phase = "准备导出扫描缓存"
-        let currentToken = ScanToken()
-        token = currentToken
-        Task {
-            do {
-                let artifact = try await Task.detached(priority: .userInitiated) {
-                    try OverviewReportEngine().generate(cache: cache, lifetime: lifetime, token: currentToken) { phase in
-                        Task { @MainActor in self.applyPhase(phase, token: currentToken) }
-                    }
-                }.value
-                try currentToken.checkCancellation()
-                artifacts.insert(artifact, at: 0)
-                selectedID = artifact.id
+                remember(artifact)
                 phase = "概述已生成"
-            } catch is CancellationError { phase = "生成已取消" }
-            catch { message = error.localizedDescription }
-            isBusy = false
-            canCancel = false
+            } catch is CancellationError {
+                phase = "已取消生成"
+            } catch {
+                phase = ""
+                message = error.localizedDescription
+            }
         }
     }
 
     func open(_ directory: URL) {
         guard !isBusy else { return }
-        isBusy = true
-        phase = "读取概述清单"
+        let current = begin("读取概述")
         Task {
+            defer { finish() }
             do {
-                let artifact = try await Task.detached(priority: .utility) { try OverviewReportEngine().open(directory) }.value
-                artifacts.removeAll { $0.id == artifact.id }
-                artifacts.insert(artifact, at: 0)
-                selectedID = artifact.id
-            } catch { message = error.localizedDescription }
-            isBusy = false
-        }
-    }
-
-    func analyze() {
-        guard !isBusy, let artifact = selected else { return }
-        isBusy = true
-        canCancel = true
-        phase = "分析应用、服务和使用证据"
-        let currentToken = ScanToken()
-        token = currentToken
-        Task {
-            do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try OverviewReportEngine().analyze(artifact, token: currentToken) { phase in
-                        Task { @MainActor in self.applyPhase(phase, token: currentToken) }
+                let loaded = try await Task.detached(priority: .utility) {
+                    let engine = OverviewReportEngine()
+                    let base = try engine.open(directory)
+                    try current.checkCancellation()
+                    do {
+                        return (try engine.restoreAnalysis(base, token: current), nil as String?)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        return (base, "已有分析无法恢复。\(error.localizedDescription)")
                     }
                 }.value
-                try currentToken.checkCancellation()
-                if let index = artifacts.firstIndex(where: { $0.id == result.id }) { artifacts[index] = result }
-                phase = "归属分析完成"
-            } catch is CancellationError { phase = "分析已取消，上次结果保留" }
-            catch { message = error.localizedDescription }
-            isBusy = false
-            canCancel = false
+                try current.checkCancellation()
+                remember(loaded.0)
+                message = loaded.1
+                phase = ""
+            } catch is CancellationError {
+                phase = "已取消打开概述"
+            } catch {
+                phase = ""
+                message = error.localizedDescription
+            }
         }
     }
 
-    func trash(_ finding: OverviewFinding) {
+    func share() -> AgentAnalysisHandoff? {
+        guard !isBusy, let selected else { return nil }
+        guard FileManager.default.fileExists(atPath: selected.directory.appendingPathComponent("entries.jsonl").path) else {
+            message = "概述已不可用。请重新生成或打开其他概述。"
+            return nil
+        }
+        return AgentAnalysisHandoff(artifactDirectory: selected.directory,
+            prompt: AgentAnalysisHandoffBuilder.prompt(for: selected, refresh: nil, preferBundledResources: true))
+    }
+
+    func analyze(in directory: URL) {
         guard !isBusy, let artifact = selected else { return }
-        isBusy = true
-        phase = "重新检查当前使用情况与文件标识"
+        guard directory == artifact.directory else {
+            message = "当前概述已切换，请重新选择要分析的概述。"
+            return
+        }
+        let current = begin("分析应用、服务和使用证据")
         Task {
+            defer { finish() }
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try OverviewReportEngine().analyze(artifact, token: current, reuseIdentical: true) { phase in
+                        Task { @MainActor in self.applyPhase(phase, token: current) }
+                    }
+                }.value
+                remember(result)
+                phase = "归属分析完成"
+            } catch is CancellationError {
+                phase = "已取消分析，已完成的结果已保留"
+            } catch {
+                phase = ""
+                message = error.localizedDescription
+            }
+        }
+    }
+
+    func trash(_ finding: OverviewFinding, in directory: URL, didMove: @escaping @MainActor (String) async -> Void) {
+        guard !isBusy, let artifact = selected else { return }
+        guard directory == artifact.directory else {
+            message = "当前概述已切换，请重新复核要移除的项目。"
+            return
+        }
+        _ = begin("复核当前使用情况与文件标识", cancellable: false)
+        Task {
+            defer { finish() }
             do {
                 let audit = try await Task.detached(priority: .userInitiated) {
                     try OverviewReportEngine().trashReviewed(finding, artifact: artifact)
                 }.value
-                message = audit.message
-                if let index = artifacts.firstIndex(where: { $0.id == artifact.id }) {
-                    artifacts[index].preview.removeAll { UsageEvidenceCollector.contains(finding.path, $0.path) }
-                }
-                phase = "已移入废纸篓并记录审计"
-            } catch { message = error.localizedDescription }
-            isBusy = false
+                phase = "正在更新空间记录"
+                await didMove(audit.path)
+                selected?.preview.removeAll { UsageEvidenceCollector.contains(finding.path, $0.path) }
+                latestTrash = audit
+                phase = ""
+            } catch {
+                phase = ""
+                message = error.localizedDescription
+            }
         }
     }
 }

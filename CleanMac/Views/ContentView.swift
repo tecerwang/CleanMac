@@ -1,241 +1,192 @@
 import SwiftUI
-import AppKit
+import UniformTypeIdentifiers
 
-/// 根视图：侧边栏导航 + 详情区域 + 全局扫描遮罩。
 struct ContentView: View {
-    @StateObject private var model = ScannerViewModel()
-    @StateObject private var reports = OverviewReportViewModel()
-    @State private var selection: ScanSection = .overview
+    @ObservedObject var model: ScannerViewModel
+    @ObservedObject var reports: OverviewReportViewModel
+    @State private var section: ScanSection? = .overview
+    @State private var spacePage: SpacePage? = .volumes
+    @State private var recentDirectories: [String] = []
+    @State private var showScope = false
+    @State private var pickFolder = false
+    @State private var folderError: String?
+    @State private var presentedReport: CleanupReport?
+    @State private var managementMode = AppManagementMode.caches
 
-    var body: some View {
-        ZStack {
-            NavigationSplitView {
-                sidebar
-            } detail: {
-                detail
-            }
-            .disabled(model.isScanning || model.isCleaning || reports.isBusy)
-
-            if model.isScanning || model.isCleaning || reports.isBusy {
-                BlockingOverlay(
-                    title: reports.isBusy ? "正在处理概述" : model.isCleaning ? "正在清理" : "正在分析磁盘",
-                    progress: reports.isBusy ? ScanProgress(phase: reports.phase, scannedEntries: 0, fraction: nil) : model.progress,
-                    phase: reports.isBusy ? reports.phase : model.isCleaning ? model.cleaningPhase : model.progress.phase,
-                    countLabel: model.isCleaning ? "已处理" : "已分析",
-                    cancellable: reports.isBusy ? reports.canCancel : model.canCancelScan,
-                    cancel: { if reports.isBusy { reports.cancel() } else { model.cancelScan() } }
-                )
-                .transition(.opacity)
-                .zIndex(100)
-            }
-        }
-        .frame(minWidth: 1_050, minHeight: 700)
-        .onChange(of: model.completedDiskRefresh) { _, refresh in
-            guard let refresh, let cache = model.overviewCache() else { return }
-            reports.generateRefreshHandoff(cache: cache, refresh: refresh)
-        }
-        .sheet(item: Binding(
-            get: { reports.agentHandoff },
-            set: { value in if value == nil { reports.dismissAgentHandoff() } }
-        )) { handoff in
-            AgentAnalysisHandoffSheet(handoff: handoff,
-                dismiss: { reports.dismissAgentHandoff() }, retry: { reports.retryAgentHandoff() })
-        }
-        .alert("清理结果", isPresented: Binding(
-            get: { model.cleanupReport != nil },
-            set: { if !$0 { model.dismissCleanupReport() } }
-        )) {
-            Button("好", role: .cancel) { model.dismissCleanupReport() }
-        } message: {
-            if let report = model.cleanupReport {
-                Text(report.failedCount == 0
-                     ? "已处理 \(report.movedCount) 项，释放 \(report.freedText)。"
-                     : "已处理 \(report.movedCount) 项，释放 \(report.freedText)。\(report.failedCount) 项失败：\(report.errors.prefix(3).joined(separator: "；"))")
-            }
-        }
+    private var working: Bool { model.isScanning || model.isCleaning || reports.isBusy }
+    private var statusNote: String? {
+        if model.cacheStatus.contains("失败") || model.cacheStatus.contains("无法") { return model.cacheStatus }
+        if model.progress.phase.contains("已取消") { return model.progress.phase }
+        if reports.phase.contains("已取消") { return reports.phase }
+        return nil
     }
 
-    private var sidebar: some View {
-        List(selection: $selection) {
-            Section("概览") {
-                Label("分析概览", systemImage: "gauge.with.dots.needle.33percent")
-                    .tag(ScanSection.overview)
+    var body: some View {
+        NavigationSplitView {
+            List(ScanSection.allCases, selection: $section) { item in
+                Label(item.rawValue, systemImage: item.icon).tag(item)
             }
-
-            Section("清理") {
-                Label("智能清理", systemImage: "sparkles")
-                    .badge(model.selectedJunkItems.count > 0 ? Text("\(model.selectedJunkItems.count)") : nil)
-                    .tag(ScanSection.cleanup)
-                Label("卸载器", systemImage: "trash.slash")
-                    .badge(model.apps.count)
-                    .tag(ScanSection.uninstaller)
-            }
-
-            Section("磁盘空间分析") {
-                Label("大文件", systemImage: "doc.fill")
-                    .badge(model.result?.largestFiles.count ?? 0)
-                    .tag(ScanSection.files)
-                Label("大型目录", systemImage: "folder.fill")
-                    .badge(model.result?.largestFolders.count ?? 0)
-                    .tag(ScanSection.folders)
-                Label("应用残留", systemImage: "app.badge.checkmark")
-                    .badge(model.result?.residues.count ?? 0)
-                    .tag(ScanSection.residues)
-            }
-
-            Section("工具") {
-                Label("概述与归属分析", systemImage: "doc.text.magnifyingglass")
-                    .tag(ScanSection.reports)
-                ForEach(model.filesystemRows) { entry in
-                    FileSystemRow(entry: entry, isExpanded: model.isDirectoryExpanded(entry.path), refresh: {
-                        model.refreshDirectory(entry.path)
-                    }, toggle: {
-                        model.toggleDirectory(entry.path)
-                    })
-                    .padding(.leading, CGFloat(entry.depth) * 14)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        selection = .filesystem(entry.path)
-                    }
-                    .tag(ScanSection.filesystem(entry.path))
-                }
-                Label("开发库查询", systemImage: "shippingbox")
-                    .tag(ScanSection.libraries)
-            }
-
-        }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .top) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text("空间管理中心")
-                        .font(.headline)
-                    if model.isScanning {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 165, ideal: 190, max: 240)
+        } detail: {
+            detail
+                .navigationTitle((section ?? .overview).rawValue)
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu("扫描…", systemImage: "magnifyingglass") {
+                            Button("扫描常用位置…") { showScope = true }
+                                .keyboardShortcut("r", modifiers: [.command, .shift])
+                            Button("选择要扫描的文件夹…") { pickFolder = true }
+                        }
+                        .disabled(working)
+                        .accessibilityLabel("扫描选项")
+                        .help("选择要扫描的位置")
                     }
                 }
-                if let result = model.result {
-                    Text("最近一次分析：\(result.generatedAt)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("准备开始一次只读分析")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if !model.cacheStatus.isEmpty {
-                    Text(model.cacheStatus)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+        }
+        .frame(minWidth: 980, minHeight: 640)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if working || model.cleanupReport != nil || statusNote != nil {
+                taskStatus
+            }
+        }
+        .sheet(isPresented: $showScope) { scanScope }
+        .sheet(item: $presentedReport) { CleanupReportSheet(report: $0) }
+        .fileImporter(isPresented: $pickFolder, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let url): scanDirectory(url.path)
+            case .failure(let error):
+                let failure = error as NSError
+                if failure.domain != NSCocoaErrorDomain || failure.code != CocoaError.userCancelled.rawValue {
+                    folderError = error.localizedDescription
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.ultraThinMaterial)
         }
-        .safeAreaInset(edge: .bottom) {
-            Button {
-                model.scan()
-            } label: {
-                Label(model.isScanning ? "分析中…" : "全面分析", systemImage: "arrow.clockwise")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(model.isScanning)
-            .help("扫描整个磁盘：大文件、大型目录与应用残留")
-            .padding()
-        }
+        .alert("无法打开文件夹", isPresented: Binding(
+            get: { folderError != nil },
+            set: { if !$0 { folderError = nil } }
+        )) {
+            Button("好") { folderError = nil }
+        } message: { Text(folderError ?? "") }
     }
 
     @ViewBuilder
     private var detail: some View {
-        switch selection {
+        switch section ?? .overview {
         case .overview:
-            OverviewView(model: model, select: { selection = $0 })
+            OverviewView(model: model, canScan: !working, startScan: { showScope = true },
+                         openSpace: openSpace, select: { section = $0 })
+        case .space:
+            SpaceBrowserView(model: model, page: $spacePage, recentDirectories: $recentDirectories, working: working,
+                             chooseFolder: { pickFolder = true }, scanDirectory: scanDirectory)
         case .cleanup:
-            CleanupView(model: model)
+            CleanupView(model: model, otherOperationInProgress: reports.isBusy, showCleanupReport: showCleanupReport)
         case .uninstaller:
-            UninstallerView(model: model)
-        case .files:
-            ItemListView(title: "大文件", subtitle: "按文件大小排序，显示完整路径与来源分类", items: model.result?.largestFiles ?? [], model: model)
-        case .folders:
-            ItemListView(title: "大型目录", subtitle: "目录大小包含所有可读取子目录的累计占用（含隐藏目录）", items: model.result?.largestFolders ?? [], model: model)
-        case .residues:
-            ItemListView(title: "应用残留", subtitle: "依据应用数据目录、Bundle Identifier 与已安装应用清单识别", items: model.result?.residues ?? [], model: model)
-        case .libraries:
-            LibraryQueryView(model: model)
+            AppManagementView(model: model, mode: $managementMode, otherOperationInProgress: reports.isBusy)
         case .reports:
             OverviewReportView(scanner: model, model: reports)
-        case .filesystem(let path):
-            DirectoryDetailView(path: path, children: model.children(for: path), totalSize: model.directorySize(for: path), warning: model.directoryWarnings[path], refresh: { model.refreshDirectory(path) }, openDirectory: { selection = .filesystem($0) })
         }
     }
-}
 
-// MARK: - 扫描遮罩
+    private func openSpace(_ page: SpacePage) {
+        spacePage = page
+        section = .space
+    }
 
-struct BlockingOverlay: View {
-    let title: String
-    let progress: ScanProgress
-    let phase: String
-    let countLabel: String
-    let cancellable: Bool
-    let cancel: () -> Void
+    private func scanDirectory(_ path: String) {
+        guard !working else { return }
+        let path = URL(fileURLWithPath: path).standardizedFileURL.path
+        openSpace(.directory(path))
+        model.refreshDirectory(path)
+    }
 
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.48)
-                .ignoresSafeArea()
+    private func showCleanupReport() {
+        presentedReport = model.cleanupReport
+    }
 
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 12) {
-                    if progress.fraction == nil {
+    private var scanScope: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Label("扫描常用位置", systemImage: "magnifyingglass")
+                .font(.title2.weight(.semibold))
+            Text("查看这些位置的大文件、大型目录和疑似应用残留。扫描只读取文件信息。")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(DiskScanner.configuredRootPaths, id: \.self) { path in
+                    Label(path, systemImage: "folder")
+                        .font(.system(.callout, design: .monospaced))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+            Text("跳过不存在的位置，受权限限制的项目会列在扫描结果中。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel) { showScope = false }
+                Button("开始扫描") {
+                    guard !working else { return }
+                    showScope = false
+                    model.scan()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(working)
+            }
+        }
+        .padding(24)
+        .frame(width: 470)
+    }
+
+    private var taskStatus: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 10) {
+                if working {
+                    if let fraction = reports.isBusy ? nil : model.progress.fraction {
+                        ProgressView(value: fraction)
+                            .progressViewStyle(.linear)
+                            .frame(width: 84)
+                            .accessibilityLabel("当前任务进度")
+                    } else {
                         ProgressView()
-                            .controlSize(.large)
+                            .controlSize(.small)
+                            .accessibilityHidden(true)
                     }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(title)
-                            .font(.title3.weight(.semibold))
-                        Text(phase.isEmpty ? "请稍候…" : phase)
-                            .font(.callout)
+                    Text(reports.isBusy ? reports.phase : model.progress.phase)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .accessibilityAddTraits(.updatesFrequently)
+                    if !reports.isBusy && model.progress.scannedEntries > 0 {
+                        Text("\(model.progress.scannedEntries.formatted()) 项")
+                            .monospacedDigit()
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
                     }
-                }
-
-                if let fraction = progress.fraction {
-                    ProgressView(value: fraction)
-                        .progressViewStyle(.linear)
-                        .tint(.accentColor)
-                } else {
-                    ProgressView()
-                        .progressViewStyle(.linear)
-                        .tint(.accentColor)
-                }
-
-                HStack {
-                    Text("\(countLabel) \(progress.scannedEntries.formatted()) 项")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
                     Spacer()
-                    if cancellable {
-                        Button("取消", action: cancel)
+                    if reports.isBusy ? reports.canCancel : model.canCancelScan {
+                        Button("取消") {
+                            if reports.isBusy { reports.cancel() } else { model.cancelScan() }
+                        }
+                    }
+                } else {
+                    if let statusNote {
+                        Text(statusNote).foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .help(statusNote)
+                    } else if model.cleanupReport != nil {
+                        Label("清理结果可查看", systemImage: "checkmark.circle")
+                    }
+                    Spacer()
+                    if model.cleanupReport != nil {
+                        Button("查看结果", action: showCleanupReport)
                     }
                 }
             }
-            .padding(28)
-            .frame(width: 470)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Color.primary.opacity(0.08)))
-            .shadow(color: .black.opacity(0.35), radius: 30, y: 12)
+            .font(.callout)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 7)
+            .background(.bar)
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(title)，\(countLabel) \(progress.scannedEntries) 项")
     }
 }

@@ -7,6 +7,47 @@ private struct CLIUsageError: LocalizedError {
 }
 private struct PageComplete: Error {}
 
+private struct PageSource: Codable, Equatable {
+    let device: Int32
+    let inode: UInt64
+    let size: UInt64
+    let modified: Int
+    let modifiedNanos: Int
+    let changed: Int
+    let changedNanos: Int
+
+    init(_ handle: FileHandle) throws {
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0, info.st_size >= 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            throw OverviewError.invalid("无法读取概述记录的文件标识。")
+        }
+        device = info.st_dev
+        inode = info.st_ino
+        size = UInt64(info.st_size)
+        modified = info.st_mtimespec.tv_sec
+        modifiedNanos = info.st_mtimespec.tv_nsec
+        changed = info.st_ctimespec.tv_sec
+        changedNanos = info.st_ctimespec.tv_nsec
+    }
+}
+
+private struct PageCursor: Codable {
+    let overviewID: String
+    let findings: Bool
+    let prefix: String?
+    let disposition: String?
+    let source: PageSource
+    let byteOffset: UInt64
+    let recordOffset: Int
+}
+
+private struct PageRecordHeader: Decodable {
+    let path: String
+    let cachedBytes: Int64
+    let isDirectory: Bool
+    let disposition: String?
+}
+
 @main
 struct CleanMacCLI {
     static let version = "1.0.0"
@@ -19,9 +60,9 @@ struct CleanMacCLI {
             cleanmac \(version) — local disk-analysis automation (no deletion commands)
             capabilities
             inspect  --overview PATH
-            entries  --overview PATH [--path-prefix PATH] [--limit 100] [--offset 0]
+            entries  --overview PATH [--path-prefix PATH] [--limit 100] [--offset 0 | --cursor TOKEN]
             analyze  --overview PATH
-            findings --overview PATH [--disposition retain|unknown|review] [--path-prefix PATH] [--limit 100] [--offset 0]
+            findings --overview PATH [--disposition retain|unknown|review] [--path-prefix PATH] [--limit 100] [--offset 0 | --cursor TOKEN]
             scan     (--path PATH | --all) [--lifetime temporary|persistent] [--output-root PATH] [--resources PATH]
             export   [--cache PATH] [--path PATH] [--lifetime temporary|persistent] [--output-root PATH] [--resources PATH]
             stdout: one JSON envelope; stderr: JSONL progress. SIGINT/SIGTERM: cooperative cancellation.
@@ -59,8 +100,8 @@ struct CleanMacCLI {
         switch command {
         case "capabilities": allowed = []
         case "inspect", "analyze": allowed = ["overview"]
-        case "entries": allowed = ["overview", "path-prefix", "limit", "offset"]
-        case "findings": allowed = ["overview", "path-prefix", "limit", "offset", "disposition"]
+        case "entries": allowed = ["overview", "path-prefix", "limit", "offset", "cursor"]
+        case "findings": allowed = ["overview", "path-prefix", "limit", "offset", "cursor", "disposition"]
         case "scan": allowed = ["path", "all", "lifetime", "output-root", "resources"]
         default: allowed = ["cache", "path", "lifetime", "output-root", "resources"]
         }
@@ -75,8 +116,8 @@ struct CleanMacCLI {
         case "inspect":
             return try describe(open(options))
         case "entries", "findings":
-            let artifact = try open(options)
-            return try page(artifact, findings: command == "findings", options: options, token: token)
+            let directory = try overviewDirectory(options)
+            return try page(directory, findings: command == "findings", options: options, token: token)
         case "analyze":
             let artifact = try open(options)
             let analyzed = try OverviewReportEngine().analyze(artifact, token: token) { phase in progress(phase) }
@@ -106,24 +147,30 @@ struct CleanMacCLI {
                     throw CLIUsageError(message: "scan 必须且只能指定 --path 或 --all。")
                 }
                 if let path = options["path"] {
-                    let root = try absoluteURL(path)
+                    let root = URL(fileURLWithPath: try OverviewReportEngine.location(absoluteURL(path)), isDirectory: true)
                     var isDirectory: ObjCBool = false
                     guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
                         throw CLIUsageError(message: "--path 必须为现有目录。")
                     }
+                    try OverviewReportEngine.validateOutput(OverviewReportEngine.outputRoot(lifetime: lifetime, destinationRoot: output),
+                        against: [root.path])
                     let result = await DirectoryScanner().scanDirectory(at: root, token: token, retainTree: true) { update in
                         progress(update.phase, count: update.scannedEntries)
                     }
                     try token.checkCancellation()
                     if result.cancelled { throw CancellationError() }
-                    let warning = result.unreadableCount > 0 ? "有 \(result.unreadableCount) 项无法读取，当前为可读取内容的统计。" : nil
-                    var warnings: [String: String] = [:]
-                    if let warning {
-                        for path in result.childrenByPath.keys { try token.checkCancellation(); warnings[path] = warning }
+                    guard result.rootWasRead != false else { throw OverviewError.invalid("无法读取扫描目录。请检查目录是否可访问。") }
+                    var warnings = result.warningsByPath ?? [:]
+                    let excludedMounts = result.excludedMountCount ?? 0
+                    if result.unreadableCount > 0 || excludedMounts > 0 {
+                        warnings[root.path] = "有 \(result.unreadableCount) 项无法读取，跳过 \(excludedMounts) 个其他卷目录。"
                     }
                     cache = snapshot(children: result.childrenByPath, sizes: result.sizesByPath, warnings: warnings)
                     refresh = DiskRefreshCompletion(refreshedRoot: root.path)
                 } else {
+                    let existingRoots = DiskScanner.configuredRootPaths.filter { FileManager.default.fileExists(atPath: $0) }
+                    try OverviewReportEngine.validateOutput(OverviewReportEngine.outputRoot(lifetime: lifetime, destinationRoot: output),
+                        against: existingRoots)
                     let result = await DiskScanner().scan(token: token) { update in progress(update.phase, count: update.scannedEntries) }
                     try token.checkCancellation()
                     guard !result.cancelled, result.directorySnapshot != nil else { throw CancellationError() }
@@ -139,7 +186,7 @@ struct CleanMacCLI {
                 guard let loaded = try await ScanCacheStore(url: cacheURL).load() else { throw OverviewError.invalid("扫描缓存不存在。") }
                 try token.checkCancellation()
                 refresh = DiskRefreshCompletion(refreshedRoot: try options["path"].map { try absoluteURL($0).path }, finishedAt: loaded.savedAt)
-                cache = AgentAnalysisHandoffBuilder.scopedCache(loaded, refresh: refresh)
+                cache = try AgentAnalysisHandoffBuilder.scopedCache(loaded, refresh: refresh, token: token)
                 guard !cache.directoryChildren.isEmpty else { throw OverviewError.invalid("所选范围没有缓存记录；不会自动重新扫描。") }
             }
             let artifact = try OverviewReportEngine().generate(cache: cache, lifetime: lifetime, destinationRoot: output,
@@ -179,8 +226,12 @@ struct CleanMacCLI {
     }
 
     static func open(_ options: [String: String]) throws -> OverviewArtifact {
+        try OverviewReportEngine().open(overviewDirectory(options))
+    }
+
+    static func overviewDirectory(_ options: [String: String]) throws -> URL {
         guard let path = options["overview"] else { throw CLIUsageError(message: "缺少 --overview。") }
-        return try OverviewReportEngine().open(absoluteURL(path))
+        return try absoluteURL(path)
     }
 
     static func snapshot(children: [String: [DirectoryEntry]], sizes: [String: Int64], warnings: [String: String], result: ScanResult? = nil) -> PersistedScanCache {
@@ -203,71 +254,79 @@ struct CleanMacCLI {
                 ? (directory + "/agent-prompt.txt") as Any : NSNull()]
     }
 
-    /// Constrain a completed-analysis pointer and all files it names to this package.
-    static func latestAnalysis(_ artifact: OverviewArtifact) throws -> URL {
-        let pointer = try contained(artifact.directory.appendingPathComponent("latest-analysis.json"), in: artifact.directory)
-        let size = (try pointer.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        guard size <= 1_024 else { throw OverviewError.invalid("分析指针过大。") }
-        let name = try OverviewReportEngine.decoder().decode(String.self, from: Data(contentsOf: pointer))
-        guard name.hasPrefix("analysis-"), UUID(uuidString: String(name.dropFirst("analysis-".count))) != nil,
-              !name.contains("/") else { throw OverviewError.invalid("无效的已完成分析指针。") }
-        let folder = try contained(artifact.directory.appendingPathComponent(name), in: artifact.directory)
-        let analysisURL = try contained(folder.appendingPathComponent("analysis.json"), in: artifact.directory)
-        guard ((try analysisURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) <= 1_048_576 else { throw OverviewError.invalid("分析摘要过大。") }
-        let analysis = try OverviewReportEngine.decoder().decode(OverviewAnalysis.self, from: Data(contentsOf: analysisURL))
-        guard analysis.overviewID == artifact.id else { throw OverviewError.invalid("分析不属于该概述。") }
-        return folder
-    }
-
-    static func contained(_ file: URL, in directory: URL) throws -> URL {
-        let root = directory.resolvingSymlinksInPath().standardizedFileURL.path
-        let resolved = file.resolvingSymlinksInPath().standardizedFileURL
-        guard resolved.path.hasPrefix(root + "/") else { throw OverviewError.invalid("分析路径越出概述目录。") }
-        return resolved
-    }
-
-    static func page(_ artifact: OverviewArtifact, findings: Bool, options: [String: String], token: ScanToken) throws -> [String: Any] {
+    static func page(_ directory: URL, findings: Bool, options: [String: String], token: ScanToken) throws -> [String: Any] {
         guard let limit = Int(options["limit"] ?? "100"), (1...10_000).contains(limit),
               let offset = Int(options["offset"] ?? "0"), (0...100_000_000).contains(offset) else {
             throw CLIUsageError(message: "--limit 为 1–10000，--offset 为 0–100000000。")
         }
-        let prefix = try options["path-prefix"].map { try UsageEvidenceCollector.normalized(absoluteURL($0).path) }
-        if let disposition = options["disposition"], !["retain", "unknown", "review"].contains(disposition) {
+        guard options["cursor"] == nil || options["offset"] == nil else {
+            throw CLIUsageError(message: "--offset 与 --cursor 不能同时使用。")
+        }
+        let prefix = try options["path-prefix"].map(absoluteURL)
+        let disposition = options["disposition"]
+        if let disposition, !["retain", "unknown", "review"].contains(disposition) {
             throw CLIUsageError(message: "--disposition 必须为 retain、unknown 或 review。")
         }
-        let source = findings ? try contained(latestAnalysis(artifact).appendingPathComponent("findings.jsonl"), in: artifact.directory)
-            : artifact.directory.appendingPathComponent("entries.jsonl")
+        let overview = try OverviewReportEngine.identity(directory)
+        let source: URL
+        if findings {
+            guard let latest = try OverviewReportEngine.latestAnalysis(in: directory, overviewID: overview.id, recordCount: overview.recordCount) else {
+                throw OverviewError.invalid("此概述还没有已完成的归属分析。")
+            }
+            source = latest.findings
+        } else {
+            source = try OverviewReportEngine.regularFile(directory.appendingPathComponent("entries.jsonl"))
+        }
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        let sourceIdentity = try PageSource(input)
+        let decoder = OverviewReportEngine.decoder()
+        var byteOffset: UInt64 = 0
+        var recordOffset = offset
+        if let encoded = options["cursor"] {
+            guard encoded.utf8.count <= 8_192, let data = Data(base64Encoded: encoded),
+                  let cursor = try? decoder.decode(PageCursor.self, from: data),
+                  cursor.overviewID == overview.id, cursor.findings == findings, cursor.prefix == prefix?.path,
+                  cursor.disposition == disposition, cursor.source == sourceIdentity, cursor.recordOffset > 0,
+                  cursor.recordOffset < Int.max - 10_000, cursor.byteOffset > 0, cursor.byteOffset < sourceIdentity.size else {
+                throw CLIUsageError(message: "游标无效、筛选条件不同或记录已变化，请从首页重新查询。")
+            }
+            try input.seek(toOffset: cursor.byteOffset - 1)
+            guard try input.read(upToCount: 1) == Data([0x0a]) else {
+                throw CLIUsageError(message: "游标未指向一条完整记录。")
+            }
+            byteOffset = cursor.byteOffset
+            recordOffset = cursor.recordOffset
+        }
+        let prefixes = prefix.map(OverviewReportEngine.pathSpellings) ?? []
         var items: [Any] = []
         var skipped = 0
-        var more = false
+        var next: PageCursor?
         do {
-            try OverviewReportEngine.readLines(source) { data in
+            try OverviewReportEngine.readLines(input, startAt: byteOffset) { data, lineOffset in
                 try token.checkCancellation()
-                let path: String
-                let disposition: String?
-                let item: Any
-                if findings {
-                    let finding = try OverviewReportEngine.decoder().decode(OverviewFinding.self, from: data)
-                    guard finding.cachedBytes >= 0 else { throw OverviewError.invalid("记录大小无效。") }
-                    path = finding.path; disposition = finding.disposition; item = try object(finding)
-                } else {
-                    let record = try OverviewReportEngine.decoder().decode(OverviewRecord.self, from: data)
-                    guard record.cachedBytes >= 0 else { throw OverviewError.invalid("记录大小无效。") }
-                    path = record.path; disposition = nil; item = try object(record)
+                let header = try decoder.decode(PageRecordHeader.self, from: data)
+                guard header.cachedBytes >= 0, OverviewReportEngine.validPath(header.path),
+                      !findings || ["retain", "unknown", "review"].contains(header.disposition ?? "") else {
+                    throw OverviewError.invalid("记录路径、大小或处理状态无效。")
                 }
-                guard path.hasPrefix("/"), !path.utf8.contains(0),
-                      URL(fileURLWithPath: path, isDirectory: false).standardizedFileURL.path == path else {
-                    throw OverviewError.invalid("记录路径无效。")
-                }
-                if let prefix, !UsageEvidenceCollector.contains(prefix, path) { return }
-                if let filter = options["disposition"], filter != disposition { return }
+                if !prefixes.isEmpty, !prefixes.contains(where: { UsageEvidenceCollector.contains($0, header.path) }) { return }
+                if let disposition, disposition != header.disposition { return }
                 if skipped < offset { skipped += 1; return }
-                if items.count == limit { more = true; throw PageComplete() }
-                items.append(item)
+                if items.count == limit {
+                    next = PageCursor(overviewID: overview.id, findings: findings, prefix: prefix?.path, disposition: disposition,
+                        source: sourceIdentity, byteOffset: lineOffset, recordOffset: recordOffset + items.count)
+                    throw PageComplete()
+                }
+                if findings { items.append(try object(decoder.decode(OverviewFinding.self, from: data))) }
+                else { items.append(try object(decoder.decode(OverviewRecord.self, from: data))) }
             }
         } catch is PageComplete {}
         try token.checkCancellation()
-        return ["overviewID": artifact.id, "items": items, "nextOffset": more ? (offset + items.count) as Any : NSNull()]
+        guard try PageSource(input) == sourceIdentity else { throw OverviewError.invalid("查询期间记录文件已变化，请重试。") }
+        let nextCursor = try next.map { try OverviewReportEngine.encoder().encode($0).base64EncodedString() }
+        return ["overviewID": overview.id, "items": items, "nextOffset": next?.recordOffset as Any? ?? NSNull(),
+            "nextCursor": nextCursor as Any? ?? NSNull()]
     }
 
     static func object<T: Encodable>(_ value: T) throws -> Any {

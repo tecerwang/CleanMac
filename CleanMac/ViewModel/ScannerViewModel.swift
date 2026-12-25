@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import Combine
+import AppKit
 
 @MainActor
 final class ScannerViewModel: ObservableObject {
@@ -17,33 +18,64 @@ final class ScannerViewModel: ObservableObject {
     private let cacheStore: ScanCacheStore
     typealias ScanOperation = @Sendable (ScanToken, @escaping @Sendable (ScanProgress) -> Void) async -> ScanResult
     typealias DirectoryOperation = @Sendable (String, ScanToken, @escaping @Sendable (ScanProgress) -> Void) async -> DirectoryScanResult
+    typealias UninstallerOperation = @Sendable (ScanToken, @escaping @Sendable (ScanProgress) -> Void) async -> [AppEntry]
+    typealias RelatedDataOperation = @Sendable (AppEntry, ScanToken) async -> [JunkItem]
     private let scanOperation: ScanOperation
     private let directoryOperation: DirectoryOperation
+    private let uninstallerOperation: UninstallerOperation
+    private let relatedDataOperation: RelatedDataOperation
     private enum SnapshotStage { case none, preparing, ready }
     private var snapshotStage: SnapshotStage = .none
     private var libraryResults: [String: [DiskItem]] = [:]
+    private var libraryDiagnostics: [String: LibraryScanDiagnostics] = [:]
     private var cacheSavedAt: Date?
+    private var cacheNeedsFullSave = false
 
     // 文件系统浏览
     @Published private(set) var filesystemRows: [DirectoryEntry] = []
+    @Published private(set) var directoryRevision: UInt64 = 0
+    private var expansionRevision: UInt64 = 0
+    private var rowToken: ScanToken?
+    private var directoryRefreshFailure: (path: String, message: String)?
 
     // 智能清理
     @Published private(set) var cleanupCategories: [JunkCategory] = []
     @Published private(set) var checkedJunkIDs = Set<String>()
     @Published private(set) var cleanupReport: CleanupReport?
+    @Published private(set) var cleanupScannedAt: Date?
     @Published private(set) var isCleaning = false
     @Published private(set) var cleaningPhase = ""
+    @Published private(set) var cleanupNeedsRefresh = false
+    private var activeCleanupID: UUID?
+
+    // 应用缓存仅在当前会话共享，勾选状态独立于智能清理和卸载。
+    @Published private(set) var appCaches: AppCacheSnapshot?
+    @Published private(set) var checkedCacheIDs = Set<String>()
+    @Published private(set) var scanningAppCaches = false
 
     // 磁盘卷
     @Published private(set) var volumes: [VolumeInfo] = []
+    private var volumeObservations = Set<AnyCancellable>()
+    private var volumeTask: Task<Void, Never>?
+    private let observesVolumes: Bool
 
     // 卸载器
     @Published private(set) var apps: [AppEntry] = []
-    @Published var selectedAppID: String?
+    @Published private(set) var hasScannedApps = false
+    @Published var selectedAppID: String? {
+        didSet {
+            if selectedAppID != oldValue { loadRelatedData() }
+        }
+    }
     @Published private(set) var relatedItems: [JunkItem] = []
     @Published private(set) var checkedRelatedIDs = Set<String>()
+    @Published private(set) var isLoadingRelatedData = false
+    private var loadedRelatedAppID: String?
+    private var relatedScanToken: ScanToken?
 
     private var token: ScanToken?
+    @Published private(set) var isRestoringScanCache = false
+    var canBrowseAppCaches: Bool { !isCleaning && (!isScanning || (isRestoringScanCache && !scanningAppCaches)) }
     var canCancelScan: Bool { isScanning && token != nil && !isCancelling && !isCommittingSnapshot }
 
     private let filesystemRoots: [DirectoryEntry] = [
@@ -65,12 +97,22 @@ final class ScannerViewModel: ObservableObject {
          },
          directoryOperation: @escaping DirectoryOperation = { path, token, progress in
              await DirectoryScanner().scanDirectory(at: URL(fileURLWithPath: path), token: token, retainTree: true, progress: progress)
+         },
+         uninstallerOperation: @escaping UninstallerOperation = { token, progress in
+             await UninstallerScanner().apps(token: token, progress: progress)
+         },
+         relatedDataOperation: @escaping RelatedDataOperation = { app, token in
+             UninstallerScanner().relatedData(for: app, token: token)
          }) {
         self.cacheStore = cacheStore
+        self.observesVolumes = observeVolumes
         self.scanOperation = scanOperation
         self.directoryOperation = directoryOperation
+        self.uninstallerOperation = uninstallerOperation
+        self.relatedDataOperation = relatedDataOperation
         filesystemRows = filesystemRoots
         if restoreCache {
+            isRestoringScanCache = true
             beginBusy("正在读取上次扫描记录")
             Task {
                 do {
@@ -87,21 +129,38 @@ final class ScannerViewModel: ObservableObject {
                         directoryWarnings = cache.directoryWarnings
                         libraryItems = cache.libraryItems
                         librarySource = cache.librarySource.flatMap(LibrarySource.init(rawValue:)) ?? .npm
-                        libraryResults = cache.libraryResults ?? [librarySource.rawValue: cache.libraryItems]
-                        expandedDirectories = cache.expandedDirectories
+                        libraryResults = cache.libraryResults ?? (cache.librarySource == nil ? [:] : [librarySource.rawValue: cache.libraryItems])
+                        libraryDiagnostics = cache.libraryDiagnostics ?? [:]
                         cacheStatus = "已载入缓存 · \(cache.savedAt.formatted(date: .abbreviated, time: .shortened))"
-                        filesystemRows = rows
+                        directoryRevision &+= 1
+                        if expansionRevision == 0 {
+                            expandedDirectories = cache.expandedDirectories
+                            filesystemRows = rows
+                        } else {
+                            rebuildFilesystemRows()
+                        }
                     }
                 } catch {
                     cacheStatus = "无法读取缓存：\(error.localizedDescription)"
                 }
-                isScanning = false
+                isRestoringScanCache = false
+                if !scanningAppCaches { isScanning = false }
             }
         }
-        if observeVolumes { loadVolumes() }
+        if observeVolumes {
+            loadVolumes()
+            for notification in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+                NSWorkspace.shared.notificationCenter.publisher(for: notification).sink { [weak self] _ in
+                    Task { @MainActor in self?.loadVolumes() }
+                }.store(in: &volumeObservations)
+            }
+            NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).sink { [weak self] _ in
+                Task { @MainActor in self?.loadVolumes() }
+            }.store(in: &volumeObservations)
+        }
     }
 
-    private func persistScanCache() async {
+    private func persistScanCache(patch: DirectoryCachePatch? = nil) async {
         isCommittingSnapshot = true
         let previousProgress = progress
         progress = ScanProgress(phase: "正在保存扫描记录（提交阶段）", scannedEntries: progress.scannedEntries, fraction: nil)
@@ -110,15 +169,21 @@ final class ScannerViewModel: ObservableObject {
         // encoding a second copy inside the overview scan result.
         var summary = result
         summary?.directorySnapshot = nil
-        let cache = PersistedScanCache(result: summary, directoryChildren: directoryChildren,
+        let cache = PersistedScanCache(savedAt: patch?.savedAt ?? Date(), result: summary, directoryChildren: directoryChildren,
             directorySizes: directorySizes, directoryWarnings: directoryWarnings,
             libraryItems: libraryItems, librarySource: librarySource.rawValue,
-            expandedDirectories: expandedDirectories, libraryResults: libraryResults)
+            expandedDirectories: expandedDirectories, libraryResults: libraryResults, libraryDiagnostics: libraryDiagnostics)
         do {
-            try await cacheStore.save(cache)
+            if let patch, !cacheNeedsFullSave {
+                try await cacheStore.save(patch, compacting: cache)
+            } else {
+                try await cacheStore.save(cache)
+            }
             cacheSavedAt = cache.savedAt
+            cacheNeedsFullSave = false
             cacheStatus = "缓存已保存 · \(cache.savedAt.formatted(date: .abbreviated, time: .shortened))"
         } catch {
+            cacheNeedsFullSave = true
             cacheStatus = "缓存保存失败：\(error.localizedDescription)"
         }
     }
@@ -134,7 +199,8 @@ final class ScannerViewModel: ObservableObject {
         return PersistedScanCache(savedAt: cacheSavedAt ?? Date(), result: summary,
             directoryChildren: directoryChildren, directorySizes: directorySizes,
             directoryWarnings: directoryWarnings, libraryItems: libraryItems,
-            librarySource: librarySource.rawValue, expandedDirectories: expandedDirectories, libraryResults: libraryResults)
+            librarySource: librarySource.rawValue, expandedDirectories: expandedDirectories,
+            libraryResults: libraryResults, libraryDiagnostics: libraryDiagnostics)
     }
 
     func cancelScan() {
@@ -175,10 +241,11 @@ final class ScannerViewModel: ObservableObject {
     // MARK: - 磁盘分析
 
     func scan() {
-        guard !isScanning else { return }
+        guard !isScanning, !isCleaning else { return }
         beginBusy("准备分析")
         let scanToken = makeToken()
         let previous = publicationState()
+        let expansionAtStart = expansionRevision
         let roots = filesystemRoots
         let operation = scanOperation
         let work = Task.detached(priority: .userInitiated) {
@@ -197,7 +264,7 @@ final class ScannerViewModel: ObservableObject {
             do {
                 let prepared = try await work.value
                 try await self.publishPreparedSnapshot(prepared, token: scanToken, refreshedRoot: nil,
-                    entryCount: prepared.summary?.entryCount ?? 0)
+                    entryCount: prepared.summary?.entryCount ?? 0, expansionAtStart: expansionAtStart)
             } catch {
                 self.finishCancelledPublication(token: scanToken)
             }
@@ -221,7 +288,7 @@ final class ScannerViewModel: ObservableObject {
     }
 
     private func publishPreparedSnapshot(_ prepared: PreparedScanPublication, token currentToken: ScanToken,
-                                         refreshedRoot: String?, entryCount: Int) async throws {
+                                         refreshedRoot: String?, entryCount: Int, expansionAtStart: UInt64) async throws {
         try currentToken.checkCancellation()
         snapshotStage = .ready
         progress = ScanProgress(phase: "扫描结果已就绪，准备发布", scannedEntries: entryCount, fraction: nil)
@@ -234,14 +301,23 @@ final class ScannerViewModel: ObservableObject {
         directoryChildren = prepared.children
         directorySizes = prepared.sizes
         directoryWarnings = prepared.warnings
-        expandedDirectories = prepared.expanded
-        filesystemRows = prepared.rows
+        directoryRevision &+= 1
+        directoryRefreshFailure = nil
+        rowToken?.cancel()
+        if expansionRevision == expansionAtStart {
+            expandedDirectories = prepared.expanded
+            filesystemRows = prepared.rows
+        } else {
+            if let refreshedRoot { expandedDirectories.insert(refreshedRoot) }
+            rebuildFilesystemRows()
+        }
         progress = ScanProgress(phase: refreshedRoot == nil ? "分析完成" : "目录刷新完成", scannedEntries: entryCount, fraction: 1)
-        await persistScanCache()
+        await persistScanCache(patch: prepared.patch)
         snapshotStage = .none
         isScanning = false
         isCancelling = false
         completedDiskRefresh = DiskRefreshCompletion(refreshedRoot: refreshedRoot)
+        if observesVolumes { loadVolumes() }
     }
 
     private func finishCancelledPublication(token currentToken: ScanToken) {
@@ -273,7 +349,7 @@ final class ScannerViewModel: ObservableObject {
     }
 
     func scanCleanup() {
-        guard !isScanning else { return }
+        guard !isScanning, !isCleaning else { return }
         beginBusy("扫描垃圾文件")
         let scanToken = makeToken()
         let work = Task.detached(priority: .userInitiated) {
@@ -287,8 +363,7 @@ final class ScannerViewModel: ObservableObject {
         Task { @MainActor in
             let categories = await work.value
             if scanToken.isCancelled {
-                self.progress = ScanProgress(phase: "垃圾扫描已取消", scannedEntries: 0, fraction: nil)
-                self.isScanning = false
+                self.finishCancelledPublication(token: scanToken)
                 return
             }
             self.cleanupCategories = categories
@@ -299,7 +374,8 @@ final class ScannerViewModel: ObservableObject {
                 }
             }
             self.checkedJunkIDs = defaults
-            self.cleanupReport = nil
+            self.cleanupScannedAt = Date()
+            self.cleanupNeedsRefresh = false
             self.progress = ScanProgress(phase: "垃圾扫描完成", scannedEntries: categories.reduce(0) { $0 + $1.items.count }, fraction: 1)
             self.isScanning = false
         }
@@ -335,104 +411,178 @@ final class ScannerViewModel: ObservableObject {
         }
     }
 
-    func isCategoryFullyChecked(_ category: JunkCategory) -> Bool {
-        let eligible = category.items.filter { !$0.permanentDeleteOnly }
-        guard !eligible.isEmpty else { return false }
-        return eligible.allSatisfy { checkedJunkIDs.contains($0.id) }
+    func cleanupPlan() -> CleanupPlan? {
+        let targets = selectedJunkItems.map(\.target)
+        guard !targets.isEmpty else { return nil }
+        return CleanupPlan(operation: .trash, targets: targets)
     }
 
-    /// 把勾选的垃圾移入废纸篓（可恢复）。
-    func runCleanup() {
-        guard !isCleaning, !isScanning else { return }
-        let paths = selectedJunkItems.map(\.path)
-        guard !paths.isEmpty else { return }
-        beginCleaning("准备移入废纸篓")
-        let scanToken = makeToken()
+    func trashCleanupPlan() -> CleanupPlan? {
+        let targets = trashItems.map(\.target)
+        guard !targets.isEmpty else { return nil }
+        return CleanupPlan(operation: .deleteFromUserTrash, targets: targets)
+    }
+
+    func diskItemPlan(_ item: DiskItem) -> CleanupPlan? {
+        guard let identity = item.identity else { return nil }
+        let target = CleanupTarget(path: item.absolutePath, name: item.name, estimatedBytes: item.size,
+                                   identity: identity, reason: item.evidence.isEmpty ? item.source : item.evidence)
+        return CleanupPlan(operation: .diskItem(revision: directoryRevision), targets: [target])
+    }
+
+    /// 各窗口共享选择。旧复核单既不能包含已取消的项目，也不能自动纳入新增项目。
+    func isCurrentReview(_ plan: CleanupPlan) -> Bool {
+        let current: CleanupPlan?
+        switch plan.operation {
+        case .diskItem(let revision):
+            guard revision == directoryRevision, plan.targets.count == 1, let target = plan.targets.first else { return false }
+            let lists = [result?.largestFiles, result?.largestFolders, result?.residues, libraryItems]
+            return lists.contains { items in
+                items?.contains { $0.absolutePath == target.path && diskItemPlan($0)?.targets == plan.targets } == true
+            }
+        case .appCaches: current = appCaches?.plan(for: checkedCacheIDs)
+        case .trash: current = cleanupPlan()
+        case .deleteFromUserTrash: current = trashCleanupPlan()
+        case .uninstall: current = uninstallPlan()
+        }
+        return current?.operation == plan.operation && current?.targets == plan.targets
+    }
+
+    func performCleanup(_ plan: CleanupPlan) {
+        guard !isCleaning, !isScanning, isCurrentReview(plan) else { return }
+        activeCleanupID = plan.id
+        if case .appCaches = plan.operation { beginCleaning("正在核对缓存归属和使用状态") }
+        else { beginCleaning("正在\(plan.operation.actionTitle)") }
         let work = Task.detached(priority: .userInitiated) {
-            let engine = CleanupEngine()
-            return engine.moveToTrash(paths, token: scanToken) { done, total, path in
+            await CleanupEngine().perform(plan) { done, total, path in
                 Task { @MainActor in
-                    self.cleaningPhase = "已处理 \(done)/\(total)：\(URL(fileURLWithPath: path).lastPathComponent)"
+                    guard self.activeCleanupID == plan.id, done >= self.progress.scannedEntries else { return }
+                    self.cleaningPhase = "已处理 \(done)/\(total) · \(URL(fileURLWithPath: path).lastPathComponent)"
                     self.progress = ScanProgress(phase: self.cleaningPhase, scannedEntries: done, fraction: total > 0 ? Double(done) / Double(total) : nil)
                 }
             }
         }
         Task { @MainActor in
             let report = await work.value
+            self.activeCleanupID = nil
             self.cleanupReport = report
+            if !report.movedPaths.isEmpty {
+                self.cleaningPhase = "正在更新扫描记录"
+                self.progress = ScanProgress(phase: self.cleaningPhase, scannedEntries: report.outcomes.count, fraction: nil)
+                await self.invalidateMovedPaths(report.movedPaths)
+            }
+            self.progress = ScanProgress(phase: "处理结束 · 成功 \(report.movedCount) · 跳过 \(report.skippedCount) · 失败 \(report.failedCount)",
+                scannedEntries: report.outcomes.count, fraction: 1)
             self.isCleaning = false
-            self.scanCleanup()
         }
     }
 
-    func dismissCleanupReport() {
-        cleanupReport = nil
-    }
-
-    /// 清空废纸篓（永久删除，不可恢复）。
-    func emptyTrash() {
-        guard !isCleaning, !isScanning else { return }
-        let paths = trashItems.map(\.path)
+    private func removeMovedCleanupItems(_ paths: [String]) {
         guard !paths.isEmpty else { return }
-        beginCleaning("准备清空废纸篓")
-        let scanToken = makeToken()
-        let work = Task.detached(priority: .userInitiated) {
-            let engine = CleanupEngine()
-            return engine.permanentlyDelete(paths, token: scanToken) { done, total, path in
-                Task { @MainActor in
-                    self.cleaningPhase = "已删除 \(done)/\(total)"
-                    self.progress = ScanProgress(phase: self.cleaningPhase, scannedEntries: done, fraction: total > 0 ? Double(done) / Double(total) : nil)
-                }
+        let moved = Set(paths)
+        var changedParents = Set<String>()
+        for path in paths {
+            var parent = DirectoryCachePatch.parentPath(of: path)
+            while let current = parent, changedParents.insert(current).inserted {
+                parent = DirectoryCachePatch.parentPath(of: current)
             }
         }
-        Task { @MainActor in
-            let report = await work.value
-            self.cleanupReport = report
-            self.isCleaning = false
-            self.scanCleanup()
+        func wasMoved(_ path: String) -> Bool {
+            var candidate = path
+            while !candidate.isEmpty && candidate != "/" {
+                if moved.contains(candidate) { return true }
+                candidate = (candidate as NSString).deletingLastPathComponent
+            }
+            return false
+        }
+        func outdated(_ path: String) -> Bool { changedParents.contains(path) || wasMoved(path) }
+        if !cleanupCategories.isEmpty {
+            cleanupCategories = cleanupCategories.map { category in
+                JunkCategory(id: category.id, name: category.name, icon: category.icon, detail: category.detail,
+                    defaultChecked: category.defaultChecked, items: category.items.filter { !outdated($0.path) }, warnings: category.warnings)
+            }
+            checkedJunkIDs = Set(checkedJunkIDs.filter { !outdated($0) })
+            cleanupNeedsRefresh = true
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if apps.contains(where: { wasMoved(CleanMacPath.expand($0.path, home: home)) }) {
+            apps.removeAll { wasMoved(CleanMacPath.expand($0.path, home: home)) }
+            if selectedApp == nil { selectedAppID = nil }
+        }
+        if selectedApp != nil && (isLoadingRelatedData || relatedItems.contains(where: { outdated($0.path) })) {
+            loadRelatedData()
         }
     }
 
-    /// 把任意路径移入废纸篓（大文件、残留、开发库条目等）。
-    func trashSingleItem(_ path: String, completion: @escaping @MainActor (CleanupReport) -> Void) {
-        guard !isCleaning else { return }
-        beginCleaning("正在移入废纸篓")
+    // MARK: - 缓存浏览
+
+    func scanAppCaches(using scanner: AppCacheScanner = AppCacheScanner()) {
+        guard canBrowseAppCaches else { return }
+        scanningAppCaches = true
+        beginBusy("查找应用和内置库")
+        let request = makeToken()
         let work = Task.detached(priority: .userInitiated) {
-            let engine = CleanupEngine()
-            return engine.moveToTrash([path]) { done, total, _ in
-                Task { @MainActor in
-                    self.cleaningPhase = "已处理 \(done)/\(total)"
-                    self.progress = ScanProgress(phase: self.cleaningPhase, scannedEntries: done, fraction: total > 0 ? Double(done) / Double(total) : nil)
-                }
+            await scanner.scan(token: request) { update in
+                Task { @MainActor in self.applyProgress(update, for: request) }
             }
         }
-        Task { @MainActor in
-            let report = await work.value
-            self.isCleaning = false
-            completion(report)
+        Task {
+            let snapshot = await work.value
+            guard token === request else { return }
+            if request.isCancelled {
+                progress = ScanProgress(phase: "缓存扫描已取消，保留上次记录", scannedEntries: progress.scannedEntries, fraction: nil)
+            } else {
+                checkedCacheIDs = []
+                appCaches = snapshot
+                progress = ScanProgress(phase: "缓存扫描完成", scannedEntries: snapshot.sources.count, fraction: 1)
+            }
+            token = nil
+            isCancelling = false
+            scanningAppCaches = false
+            isScanning = isRestoringScanCache
+            if isRestoringScanCache {
+                progress = ScanProgress(phase: "正在读取上次磁盘记录，完成后可清理", scannedEntries: 0, fraction: nil)
+            }
         }
+    }
+
+    func setCacheChecked(_ ids: Set<String>, _ checked: Bool) {
+        guard canBrowseAppCaches, let snapshot = appCaches else { return }
+        if checked {
+            checkedCacheIDs.formUnion(ids.filter { snapshot.targets[$0] != nil })
+        } else {
+            checkedCacheIDs.subtract(ids)
+        }
+    }
+
+    func appCachePlan() -> CleanupPlan? {
+        guard canBrowseAppCaches else { return nil }
+        return appCaches?.plan(for: checkedCacheIDs)
     }
 
     // MARK: - 磁盘卷
 
     func loadVolumes() {
+        volumeTask?.cancel()
         let work = Task.detached(priority: .utility) {
             VolumeScanner().volumes()
         }
-        Task { @MainActor in
-            self.volumes = await work.value
+        volumeTask = Task { @MainActor [weak self] in
+            let loaded = await work.value
+            guard !Task.isCancelled else { return }
+            self?.volumes = loaded
         }
     }
 
     // MARK: - 卸载器
 
     func scanUninstaller() {
-        guard !isScanning else { return }
+        guard !isScanning, !isCleaning else { return }
         beginBusy("读取已安装应用")
         let scanToken = makeToken()
+        let operation = uninstallerOperation
         let work = Task.detached(priority: .userInitiated) {
-            let scanner = UninstallerScanner()
-            return await scanner.apps(token: scanToken) { update in
+            await operation(scanToken) { update in
                 Task { @MainActor in
                     self.applyProgress(update, for: scanToken)
                 }
@@ -440,10 +590,18 @@ final class ScannerViewModel: ObservableObject {
         }
         Task { @MainActor in
             let appList = await work.value
+            guard !scanToken.isCancelled else {
+                self.finishCancelledPublication(token: scanToken)
+                return
+            }
+            let previousApp = self.selectedApp
             self.apps = appList
-            self.selectedAppID = nil
-            self.relatedItems = []
-            self.checkedRelatedIDs = []
+            self.hasScannedApps = true
+            if let previousApp, self.selectedApp?.identity == previousApp.identity {
+                self.loadRelatedData()
+            } else {
+                self.selectedAppID = nil
+            }
             self.progress = ScanProgress(phase: "已读取 \(appList.count) 个应用", scannedEntries: appList.count, fraction: 1)
             self.isScanning = false
         }
@@ -454,22 +612,41 @@ final class ScannerViewModel: ObservableObject {
         return apps.first { $0.id == id }
     }
 
-    /// 加载所选应用的相关数据目录。
-    func loadRelatedData(for id: String?) {
+    var relatedDataReady: Bool {
+        selectedAppID != nil && selectedAppID == loadedRelatedAppID
+    }
+
+    var relatedDataIsShared: Bool {
+        guard let app = selectedApp, !app.bundleIdentifier.isEmpty else { return false }
+        return apps.contains { $0.id != app.id && $0.bundleIdentifier.caseInsensitiveCompare(app.bundleIdentifier) == .orderedSame }
+    }
+
+    private func loadRelatedData() {
+        relatedScanToken?.cancel()
+        relatedScanToken = nil
+        loadedRelatedAppID = nil
+        isLoadingRelatedData = false
         relatedItems = []
         checkedRelatedIDs = []
-        guard let app = apps.first(where: { $0.id == id }) else { return }
+        guard let app = selectedApp, !app.isSystemApp else { return }
+        let request = ScanToken()
+        relatedScanToken = request
+        isLoadingRelatedData = true
+        let operation = relatedDataOperation
         let work = Task.detached(priority: .userInitiated) {
-            UninstallerScanner().relatedData(for: app)
+            await operation(app, request)
         }
         Task { @MainActor in
             let items = await work.value
+            guard self.relatedScanToken === request, !request.isCancelled, self.selectedAppID == app.id else { return }
             self.relatedItems = items
-            self.checkedRelatedIDs = Set(items.map(\.id))
+            self.loadedRelatedAppID = app.id
+            self.isLoadingRelatedData = false
         }
     }
 
     func setRelatedChecked(_ item: JunkItem, _ checked: Bool) {
+        guard relatedDataReady, !relatedDataIsShared else { return }
         if checked {
             checkedRelatedIDs.insert(item.id)
         } else {
@@ -477,28 +654,12 @@ final class ScannerViewModel: ObservableObject {
         }
     }
 
-    /// 卸载应用：应用本身 + 勾选的相关数据一并移入废纸篓。
-    func uninstallSelectedApp() {
-        guard !isCleaning, !isScanning, let app = selectedApp, !app.isSystemApp else { return }
-        var paths: [String] = []
-        let expanded = CleanMacPath.expand(app.path, home: FileManager.default.homeDirectoryForCurrentUser.path)
-        paths.append(expanded)
-        paths += relatedItems.filter { checkedRelatedIDs.contains($0.id) }.map(\.path)
-        beginCleaning("正在卸载 \(app.name)")
-        let work = Task.detached(priority: .userInitiated) {
-            CleanupEngine().moveToTrash(paths) { done, total, _ in
-                Task { @MainActor in
-                    self.cleaningPhase = "正在卸载 \(app.name)（\(done)/\(total)）"
-                    self.progress = ScanProgress(phase: self.cleaningPhase, scannedEntries: done, fraction: total > 0 ? Double(done) / Double(total) : nil)
-                }
-            }
-        }
-        Task { @MainActor in
-            let report = await work.value
-            self.cleanupReport = report
-            self.isCleaning = false
-            self.scanUninstaller()
-        }
+    func uninstallPlan() -> CleanupPlan? {
+        guard relatedDataReady, let app = selectedApp, !app.isSystemApp else { return nil }
+        let path = CleanMacPath.expand(app.path, home: FileManager.default.homeDirectoryForCurrentUser.path)
+        let appTarget = CleanupTarget(path: path, name: app.name, estimatedBytes: app.size, identity: app.identity, reason: "所选应用本体")
+        let related = relatedDataIsShared ? [] : relatedItems.filter { checkedRelatedIDs.contains($0.id) }.map(\.target)
+        return CleanupPlan(operation: .uninstall(appName: app.name), targets: [appTarget] + related)
     }
 
     // MARK: - 文件系统浏览
@@ -516,11 +677,19 @@ final class ScannerViewModel: ObservableObject {
         directorySizes[URL(fileURLWithPath: path).standardizedFileURL.path]
     }
 
+    func directoryWarning(for path: String) -> String? {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        if directoryRefreshFailure?.path == normalized { return directoryRefreshFailure?.message }
+        return directoryWarnings[normalized]
+    }
+
     func refreshDirectory(_ path: String) {
-        guard !isScanning else { return }
+        guard !isScanning, !isCleaning else { return }
+        let root = URL(fileURLWithPath: path).standardizedFileURL.path
         beginBusy("读取目录 \(path)")
         let scanToken = makeToken()
         let previous = publicationState()
+        let expansionAtStart = expansionRevision
         let roots = filesystemRoots
         let operation = directoryOperation
         let work = Task.detached(priority: .userInitiated) {
@@ -530,20 +699,31 @@ final class ScannerViewModel: ObservableObject {
                 }
             }
             try scanToken.checkCancellation()
+            guard outcome.rootWasRead != false else {
+                throw CocoaError(.fileReadNoPermission,
+                    userInfo: [NSLocalizedDescriptionKey: outcome.warningsByPath?[root] ?? "目录已移动或无法读取"])
+            }
             await self.beginSnapshotPreparation(token: scanToken)
-            let prepared = try ScanPublicationPreparer.directoryRefresh(outcome, root: path, previous: previous,
+            let prepared = try ScanPublicationPreparer.directoryRefresh(outcome, root: root, previous: previous,
                 roots: roots, token: scanToken) { stage, count in
                 Task { @MainActor in self.applyPreparationProgress(stage: stage, count: count, token: scanToken) }
             }
-            return (snapshot: prepared, entryCount: outcome.entries.count)
+            return (snapshot: prepared, entryCount: outcome.scannedEntryCount ?? outcome.entries.count)
         }
         Task { @MainActor in
             do {
                 let prepared = try await work.value
-                try await self.publishPreparedSnapshot(prepared.snapshot, token: scanToken,
-                    refreshedRoot: URL(fileURLWithPath: path).standardizedFileURL.path, entryCount: prepared.entryCount)
-            } catch {
+                try await self.publishPreparedSnapshot(prepared.snapshot, token: scanToken, refreshedRoot: root,
+                    entryCount: max(prepared.entryCount, self.progress.scannedEntries), expansionAtStart: expansionAtStart)
+            } catch is CancellationError {
                 self.finishCancelledPublication(token: scanToken)
+            } catch {
+                guard self.token === scanToken else { return }
+                let message = "目录刷新失败：\(error.localizedDescription)。已有记录仍可浏览。"
+                self.directoryRefreshFailure = (root, message)
+                self.progress = ScanProgress(phase: message, scannedEntries: self.progress.scannedEntries, fraction: nil)
+                self.isScanning = false
+                self.isCancelling = false
             }
         }
     }
@@ -551,12 +731,82 @@ final class ScannerViewModel: ObservableObject {
     func toggleDirectory(_ path: String) {
         if expandedDirectories.contains(path) {
             expandedDirectories.remove(path)
-        } else if directoryChildren[path] != nil {
-            expandedDirectories.insert(path)
         } else {
             expandedDirectories.insert(path)
         }
+        expansionRevision &+= 1
         rebuildFilesystemRows()
+    }
+
+    func invalidateMovedPaths(_ paths: [String]) async {
+        guard !paths.isEmpty else { return }
+        removeMovedCleanupItems(paths)
+        if let snapshot = appCaches {
+            let next = await Task.detached(priority: .userInitiated) { snapshot.invalidating(paths) }.value
+            if appCaches?.id == snapshot.id {
+                appCaches = next
+                checkedCacheIDs.formIntersection(next.targets.keys)
+            }
+        }
+        if observesVolumes { loadVolumes() }
+        let previous = publicationState()
+        let roots = filesystemRoots
+        let expansionAtStart = expansionRevision
+        let previousLibraries = libraryResults
+        let work = Task.detached(priority: .utility) {
+            let updated = try ScanPublicationPreparer.invalidating(paths, previous: previous, roots: roots)
+            let removed = Set(paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+            var affectedParents = Set<String>()
+            for path in removed {
+                var parent = DirectoryCachePatch.parentPath(of: path)
+                while let current = parent, affectedParents.insert(current).inserted {
+                    parent = DirectoryCachePatch.parentPath(of: current)
+                }
+            }
+            var changedSources = Set<String>()
+            var refreshNeeded = Set<String>()
+            var libraries: [String: [DiskItem]] = [:]
+            for (source, items) in previousLibraries {
+                libraries[source] = items.compactMap { item -> DiskItem? in
+                    var cursor: String? = item.absolutePath
+                    while let path = cursor {
+                        if removed.contains(path) { changedSources.insert(source); return nil }
+                        cursor = DirectoryCachePatch.parentPath(of: path)
+                    }
+                    if affectedParents.contains(item.absolutePath) {
+                        changedSources.insert(source)
+                        if let size = updated.patch?.sizes[item.absolutePath] { return item.withSize(size) }
+                        refreshNeeded.insert(source)
+                        return nil
+                    }
+                    return item
+                }.sorted { $0.size > $1.size }
+            }
+            return (updated, libraries, changedSources, refreshNeeded)
+        }
+        do {
+            let (updated, libraries, changedSources, refreshNeeded) = try await work.value
+            result = updated.summary
+            directoryChildren = updated.children
+            directorySizes = updated.sizes
+            directoryWarnings = updated.warnings
+            directoryRevision &+= 1
+            rowToken?.cancel()
+            if expansionAtStart == expansionRevision {
+                filesystemRows = updated.rows
+            } else {
+                rebuildFilesystemRows()
+            }
+            if !changedSources.isEmpty {
+                libraryResults = libraries
+                for source in refreshNeeded { libraryDiagnostics[source, default: LibraryScanDiagnostics()].needsRefresh = true }
+                libraryItems = libraries[librarySource.rawValue] ?? []
+            }
+            await persistScanCache(patch: updated.patch)
+            if !changedSources.isEmpty { await persistLibraryCache() }
+        } catch {
+            cacheStatus = "更新清理后的扫描记录失败：\(error.localizedDescription)"
+        }
     }
 
     // MARK: - 开发库
@@ -566,8 +816,14 @@ final class ScannerViewModel: ObservableObject {
         libraryItems = libraryResults[source.rawValue] ?? []
     }
 
+    var libraryHasResult: Bool { libraryResults[librarySource.rawValue] != nil }
+    var libraryUnreadableCount: Int? { libraryDiagnostics[librarySource.rawValue]?.unreadableCount }
+    var libraryDiscoveryLimited: Bool { libraryDiagnostics[librarySource.rawValue]?.discoveryLimited == true }
+    var libraryNeedsRefresh: Bool { libraryDiagnostics[librarySource.rawValue]?.needsRefresh == true }
+
     func queryLibraries(_ source: LibrarySource) {
-        guard !isScanning else { return }
+        guard !isScanning, !isCleaning else { return }
+        librarySource = source
         beginBusy("查询 \(source.rawValue) 库")
         let scanToken = makeToken()
         let work = Task.detached(priority: .userInitiated) {
@@ -578,22 +834,42 @@ final class ScannerViewModel: ObservableObject {
             }
         }
         Task { @MainActor in
-            let items = await work.value
-            guard !scanToken.isCancelled else {
-                self.isScanning = false
-                return
-            }
-            self.libraryItems = items
-            self.librarySource = source
-            self.libraryResults[source.rawValue] = items
-            self.progress = ScanProgress(phase: "库查询完成", scannedEntries: items.count, fraction: 1)
-            await self.persistScanCache()
+            let outcome = await work.value
+            guard !scanToken.isCancelled else { self.finishCancelledPublication(token: scanToken); return }
+            self.libraryResults[source.rawValue] = outcome.items
+            self.libraryDiagnostics[source.rawValue] = outcome.diagnostics
+            if self.librarySource == source { self.libraryItems = outcome.items }
+            self.progress = ScanProgress(phase: "库查询完成 · 找到 \(outcome.items.count) 项",
+                scannedEntries: self.progress.scannedEntries, fraction: 1)
+            await self.persistLibraryCache()
             self.isScanning = false
         }
     }
 
+    private func persistLibraryCache() async {
+        isCommittingSnapshot = true
+        defer { isCommittingSnapshot = false }
+        do {
+            try await cacheStore.saveLibraries(source: librarySource.rawValue, results: libraryResults, diagnostics: libraryDiagnostics)
+        } catch {
+            cacheStatus = "开发库记录保存失败：\(error.localizedDescription)"
+        }
+    }
+
     private func rebuildFilesystemRows() {
-        filesystemRows = (try? ScanPublicationPreparer.filesystemRows(roots: filesystemRoots, children: directoryChildren,
-            sizes: directorySizes, expanded: expandedDirectories, token: ScanToken())) ?? filesystemRoots
+        rowToken?.cancel()
+        let token = ScanToken()
+        rowToken = token
+        let roots = filesystemRoots
+        let children = directoryChildren
+        let sizes = directorySizes
+        let expanded = expandedDirectories
+        let work = Task.detached(priority: .userInitiated) {
+            try ScanPublicationPreparer.filesystemRows(roots: roots, children: children, sizes: sizes, expanded: expanded, token: token)
+        }
+        Task { @MainActor [weak self] in
+            guard let rows = try? await work.value, let self, self.rowToken === token, !token.isCancelled else { return }
+            self.filesystemRows = rows
+        }
     }
 }

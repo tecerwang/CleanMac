@@ -12,7 +12,7 @@ nonisolated struct UninstallerScanner {
 
     /// 列出已安装应用，并由 4 个 worker 并行计算每个应用包的占用大小。
     func apps(token: ScanToken? = nil, progress: @escaping @Sendable (ScanProgress) -> Void = { _ in }) async -> [AppEntry] {
-        let inventory = AppInventory().apps()
+        let inventory = AppInventory(homeURL: home).apps(token: token)
         let total = inventory.count
         let home = self.home
         let box = WorkIndex(limit: total)
@@ -24,10 +24,12 @@ nonisolated struct UninstallerScanner {
                     var local: [AppEntry] = []
                     while let index = box.nextIndex(), token?.isCancelled != true {
                         let app = inventory[index]
-                        let expanded = CleanMacPath.expand(app.displayPath, home: home.path)
-                        let size = DirectoryScanner().sizeOf(URL(fileURLWithPath: expanded), token: token)
+                        let url = URL(fileURLWithPath: CleanMacPath.expand(app.displayPath, home: home.path)).standardizedFileURL
+                        let identity = CleanupFileIdentity.capture(at: url.path)
+                        let size = DirectoryScanner().sizeOf(url, token: token)
                         let done = box.bumpProcessed()
                         progress(ScanProgress(phase: "计算大小：\(app.name)", scannedEntries: done, fraction: total > 0 ? Double(done) / Double(total) : 1))
+                        guard let identity, identity.isDirectory else { continue }
                         local.append(AppEntry(
                             id: app.displayPath,
                             name: app.name,
@@ -36,7 +38,8 @@ nonisolated struct UninstallerScanner {
                             version: app.version,
                             size: size,
                             sizeText: CleanMacFormat.bytes(size),
-                            isSystemApp: app.isSystemApp
+                            isSystemApp: app.isSystemApp,
+                            identity: identity
                         ))
                     }
                     return local
@@ -53,67 +56,51 @@ nonisolated struct UninstallerScanner {
 
     /// 查找与应用相关的数据目录（支持数据、缓存、偏好设置、容器等）。
     func relatedData(for app: AppEntry, token: ScanToken? = nil) -> [JunkItem] {
-        let installed = InstalledApp(name: app.name, bundleIdentifier: app.bundleIdentifier, displayPath: app.path, version: app.version, isSystemApp: app.isSystemApp)
-        return relatedPaths(for: installed)
-            .map { path in
-                let size = DirectoryScanner().sizeOf(URL(fileURLWithPath: path), token: token)
-                let display = CleanMacPath.display(path, home: home.path)
-                return JunkItem(
-                    id: path,
-                    path: path,
-                    displayPath: display,
-                    name: URL(fileURLWithPath: path).lastPathComponent,
-                    size: size,
-                    sizeText: CleanMacFormat.bytes(size),
-                    categoryID: "related",
-                    permanentDeleteOnly: false
-                )
-            }
-            .filter { $0.size > 0 }
-            .sorted { $0.size > $1.size }
+        var items: [JunkItem] = []
+        for path in relatedPaths(bundleID: app.bundleIdentifier, token: token) {
+            if token?.isCancelled == true { return [] }
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            guard url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path == url.deletingLastPathComponent().path,
+                  let identity = CleanupFileIdentity.capture(at: url.path), !identity.isSymbolicLink else { continue }
+            let size = DirectoryScanner().sizeOf(url, token: token)
+            items.append(JunkItem(
+                id: url.path,
+                path: url.path,
+                displayPath: CleanMacPath.display(url.path, home: home.path),
+                name: url.lastPathComponent,
+                size: size,
+                sizeText: CleanMacFormat.bytes(size),
+                categoryID: "related",
+                permanentDeleteOnly: false,
+                identity: identity
+            ))
+        }
+        return items.sorted { $0.size == $1.size ? $0.path < $1.path : $0.size > $1.size }
     }
 
-    private func relatedPaths(for app: InstalledApp) -> [String] {
-        let bundleID = app.bundleIdentifier
-        let name = app.name
-        var candidates: [String] = []
-        func add(_ path: String) {
-            if fileManager.fileExists(atPath: path) { candidates.append(path) }
-        }
-        if !bundleID.isEmpty {
-            add(home.path + "/Library/Application Support/\(bundleID)")
-            add(home.path + "/Library/Caches/\(bundleID)")
-            add(home.path + "/Library/Preferences/\(bundleID).plist")
-            add(home.path + "/Library/Containers/\(bundleID)")
-            add(home.path + "/Library/Application Scripts/\(bundleID)")
-            add(home.path + "/Library/Saved Application State/\(bundleID).savedState")
-            add(home.path + "/Library/WebKit/\(bundleID)")
-            add(home.path + "/Library/HTTPStorages/\(bundleID)")
-            add(home.path + "/Library/Logs/\(bundleID)")
-            // Group Containers：名称等于 / 以 / 结尾包含 bundleID 的共享容器
-            let groupDir = home.path + "/Library/Group Containers"
-            if let groups = try? fileManager.contentsOfDirectory(atPath: groupDir) {
-                for group in groups where group == bundleID || group.hasPrefix(bundleID + ".") || group.hasSuffix("." + bundleID) {
-                    candidates.append(groupDir + "/" + group)
-                }
-            }
-            // Preferences/ByHost 中带 bundleID 的偏好
-            let byHost = home.path + "/Library/Preferences/ByHost"
-            if let byHostFiles = try? fileManager.contentsOfDirectory(atPath: byHost) {
-                for file in byHostFiles where file.hasPrefix(bundleID) && file.hasSuffix(".plist") {
+    private func relatedPaths(bundleID: String, token: ScanToken?) -> [String] {
+        guard AppInventory.validIdentifier(bundleID) else { return [] }
+        let library = home.path + "/Library/"
+        var candidates = ["Application Support/\(bundleID)", "Caches/\(bundleID)", "Preferences/\(bundleID).plist",
+            "Containers/\(bundleID)", "Application Scripts/\(bundleID)", "Saved Application State/\(bundleID).savedState",
+            "WebKit/\(bundleID)", "HTTPStorages/\(bundleID)", "Logs/\(bundleID)"].map { library + $0 }
+
+        // Display-name matches and shared Group Containers don't establish
+        // exclusive ownership by one application.
+        let byHost = library + "Preferences/ByHost"
+        let prefix = bundleID + "."
+        let suffix = ".plist"
+        if let files = try? fileManager.contentsOfDirectory(atPath: byHost) {
+            for file in files {
+                if token?.isCancelled == true { return [] }
+                guard file.hasPrefix(prefix), file.hasSuffix(suffix) else { continue }
+                let host = file.dropFirst(prefix.count).dropLast(suffix.count)
+                if UUID(uuidString: String(host)) != nil {
                     candidates.append(byHost + "/" + file)
                 }
             }
         }
-        if !name.isEmpty && name != bundleID {
-            add(home.path + "/Library/Application Support/\(name)")
-            add(home.path + "/Library/Caches/\(name)")
-            add(home.path + "/Library/Preferences/\(name).plist")
-            add(home.path + "/Library/Logs/\(name)")
-            add(home.path + "/Library/Saved Application State/\(name).savedState")
-        }
-        var seen = Set<String>()
-        return candidates.filter { seen.insert($0).inserted }
+        return candidates
     }
 
 }

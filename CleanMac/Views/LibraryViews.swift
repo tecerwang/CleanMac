@@ -1,52 +1,53 @@
 import SwiftUI
 
-/// 开发库查询视图。
 struct LibraryQueryView: View {
     @ObservedObject var model: ScannerViewModel
-    @State private var source: LibrarySource = .npm
+    let working: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("开发库查询").font(.title.bold())
-                }
-                Spacer()
-                Picker("库生态", selection: $source) {
-                    ForEach(LibrarySource.allCases) { item in
-                        Label(item.rawValue, systemImage: item.icon).tag(item)
+            BrowserHeader(title: "开发库", detail: "按生态查看本机依赖、安装包和缓存。") {
+                Picker("库生态", selection: Binding(get: { model.librarySource }, set: model.showCachedLibraries)) {
+                    ForEach(LibrarySource.allCases) { source in
+                        Label(source.rawValue, systemImage: source.icon).tag(source)
                     }
                 }
-                .frame(width: 180)
-                Button("查询", systemImage: "magnifyingglass") {
-                    model.queryLibraries(source)
-                }
-                .buttonStyle(.borderedProminent)
+                .labelsHidden()
+                .frame(maxWidth: 170)
                 .disabled(model.isScanning)
+                Button(model.libraryHasResult ? "重新查询" : "开始查询", systemImage: "magnifyingglass") {
+                    model.queryLibraries(model.librarySource)
+                }
+                .disabled(working)
             }
-            .padding(24)
-            .background(.blue.opacity(0.06))
             Divider()
 
-            if model.libraryItems.isEmpty {
-                VStack(spacing: 16) {
-                    ContentUnavailableView("尚未查询开发库", systemImage: "shippingbox", description: Text("选择一种开发生态后开始只读查询，包括隐藏目录（如 ~/.npm、~/.cargo）。"))
-                    Button("开始查询", systemImage: "magnifyingglass") {
-                        model.queryLibraries(source)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.isScanning)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if model.libraryDiscoveryLimited {
+                warning("搜索范围达到上限，当前结果可能不完整。")
+            }
+            if model.libraryNeedsRefresh {
+                warning("部分目录已变更。重新查询可更新累计大小。")
+            }
+            if let count = model.libraryUnreadableCount, count > 0 {
+                warning("\(count.formatted()) 个位置无法读取，当前结果仅包含可读取内容。")
+            }
+            if model.libraryHasResult {
+                ItemListView(items: model.libraryItems, model: model, working: working,
+                             emptyTitle: (model.libraryUnreadableCount ?? 0) > 0 ? "没有可读取的开发库" : "未找到开发库",
+                             emptyIcon: "shippingbox")
+                    .id(model.librarySource)
             } else {
-                List(model.libraryItems) { item in
-                    ItemRow(item: item, model: model)
-                }
-                .listStyle(.inset)
+                ContentUnavailableView("尚未查询 \(model.librarySource.rawValue)", systemImage: model.librarySource.icon,
+                                       description: Text("开始查询后会显示此生态的目录和大小。"))
             }
         }
-        .navigationTitle("开发库查询")
-        .onAppear { source = model.librarySource }
-        .onChange(of: source) { _, selected in model.showCachedLibraries(selected) }
+    }
+
+    private func warning(_ message: String) -> some View {
+        Label(message, systemImage: "exclamationmark.triangle")
+            .font(.callout)
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 9)
     }
 }

@@ -5,6 +5,8 @@ import Foundation
 nonisolated struct OverviewAttribution {
     private let manifest: OverviewManifest
     private var paths: [String: [OwnershipEvidence]] = [:]
+    private var servicePaths: [String: [OwnershipEvidence]] = [:]
+    private var serviceDescendants: [String: [OwnershipEvidence]] = [:]
     private var identifiers: [String: [OwnershipEvidence]] = [:]
     private var openPaths: [String: [OwnershipEvidence]] = [:]
 
@@ -25,10 +27,21 @@ nonisolated struct OverviewAttribution {
             if token?.isCancelled == true { return }
             let evidence = OwnershipEvidence(owner: service.label, kind: "service_configuration", confidence: "high",
                 reason: "launchd 配置显式引用此路径；配置存在不代表服务已加载或运行。", sourcePath: service.plistPath, pid: nil)
-            paths[service.plistPath, default: []].append(evidence)
-            if let executable = service.executable { paths[executable, default: []].append(evidence) }
-            for path in service.referencedPaths where path != "/" && path != manifest.homePath {
-                paths[path, default: []].append(evidence)
+            let descendant = OwnershipEvidence(owner: service.label, kind: "service_configuration",
+                confidence: "high", reason: "launchd 配置引用了此目录中的内容。", sourcePath: service.plistPath, pid: nil)
+            let references = service.referencedPaths + [service.plistPath] + [service.executable].compactMap { $0 }
+            for path in Set(references).sorted() where OverviewReportEngine.validPath(path) && path != "/" && path != manifest.homePath {
+                if token?.isCancelled == true { return }
+                let key = UsageEvidenceCollector.comparisonPath(path)
+                servicePaths[key, default: []].append(evidence)
+                var ancestor = key
+                while let slash = ancestor.lastIndex(of: "/"), slash != ancestor.startIndex {
+                    ancestor = String(ancestor[..<slash])
+                    let sample = serviceDescendants[ancestor, default: []]
+                    if sample.count < 8 && !sample.contains(descendant) {
+                        serviceDescendants[ancestor, default: []].append(descendant)
+                    }
+                }
             }
             identifiers[service.label.lowercased(), default: []].append(OwnershipEvidence(owner: service.label,
                 kind: "service_label", confidence: "medium", reason: "路径组件与 launchd Label 精确匹配，待核实用途。", sourcePath: service.plistPath, pid: nil))
@@ -43,13 +56,12 @@ nonisolated struct OverviewAttribution {
             for label in serviceExecutables[file.path] ?? [] {
                 processOwners[file.pid, default: []].insert(label + "（配置可执行文件关联，待确认）")
             }
-            var path = file.path
-            while true {
+            var current: String? = file.path
+            while let path = current {
                 for match in paths[path] ?? [] where match.kind == "application_bundle" {
                     processOwners[file.pid, default: []].insert(match.owner)
                 }
-                if path == "/" { break }
-                path = URL(fileURLWithPath: path).deletingLastPathComponent().path
+                current = DirectoryCachePatch.parentPath(of: path)
             }
         }
         for file in manifest.runtime.openFiles {
@@ -58,33 +70,34 @@ nonisolated struct OverviewAttribution {
             let owner = owners.isEmpty ? file.command : file.command + "（进程映射线索：" + owners.joined(separator: "、") + "）"
             let evidence = OwnershipEvidence(owner: owner, kind: "open_file", confidence: "high",
                 reason: "PID \(file.pid) 在观察时打开该文件或目录中的内容。", sourcePath: file.path, pid: file.pid)
-            var path = file.path
-            while true {
+            var current: String? = UsageEvidenceCollector.comparisonPath(file.path)
+            while let key = current {
                 // The full observations live in manifest.json. Findings keep a
                 // bounded sample per ancestor to avoid quadratic report growth.
-                if openPaths[path, default: []].count < 8 { openPaths[path, default: []].append(evidence) }
-                if path == "/" { break }
-                path = URL(fileURLWithPath: path).deletingLastPathComponent().path
+                if openPaths[key, default: []].count < 8 { openPaths[key, default: []].append(evidence) }
+                current = DirectoryCachePatch.parentPath(of: key)
             }
         }
     }
 
     func finding(for record: OverviewRecord, fingerprint: FileFingerprint? = nil) -> OverviewFinding {
         var matches: [OwnershipEvidence] = []
-        var path = record.path
-        while true {
+        var current: String? = record.path
+        while let path = current {
             matches.append(contentsOf: paths[path] ?? [])
-            let component = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+            matches.append(contentsOf: servicePaths[UsageEvidenceCollector.comparisonPath(path)] ?? [])
+            let component = (path as NSString).lastPathComponent.lowercased()
             var identifier = component
             for suffix in [".plist", ".savedstate"] where identifier.hasSuffix(suffix) {
                 identifier = String(identifier.dropLast(suffix.count))
             }
             matches.append(contentsOf: identifiers[identifier] ?? [])
-            if path == "/" { break }
-            path = URL(fileURLWithPath: path).deletingLastPathComponent().path
+            current = DirectoryCachePatch.parentPath(of: path)
         }
-        let open = openPaths[record.path] ?? []
+        let key = UsageEvidenceCollector.comparisonPath(record.path)
+        let open = openPaths[key] ?? []
         matches.append(contentsOf: open)
+        if record.isDirectory { matches.append(contentsOf: serviceDescendants[key] ?? []) }
         var seen = Set<OwnershipEvidence>()
         matches = matches.filter { seen.insert($0).inserted }
         let disposition: String
@@ -109,11 +122,11 @@ nonisolated struct OverviewAttribution {
     /// Documents, databases, app bundles and service configurations need a separate workflow.
     static func reviewableCachePath(_ path: String, home: String) -> Bool {
         let root = home + "/Library/Caches"
-        let components = URL(fileURLWithPath: path).pathComponents.map { $0.lowercased() }
         // One proposal per direct cache child; avoid overlapping recommendations
         // and repeatedly hashing every ancestor of the same subtree.
-        let relative = String(path.dropFirst((root + "/").count))
-        return path.hasPrefix(root + "/") && !relative.isEmpty && !relative.contains("/") && !components.contains("cleanmac")
-            && !components.contains(where: { $0.hasPrefix("com.apple.") })
+        guard path.hasPrefix(root + "/") else { return false }
+        let relative = path.dropFirst(root.count + 1).lowercased()
+        return !relative.isEmpty && !relative.contains("/") && relative != "cleanmac" && relative != "wyq.cleanmac"
+            && !relative.hasPrefix("com.apple.")
     }
 }

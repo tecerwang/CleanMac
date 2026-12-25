@@ -5,7 +5,21 @@ nonisolated struct ScanWorkerResult: Sendable {
     var topFiles: [DiskItem] = []
     var folderSizes: [String: Int64] = [:]
     var errors: [String] = []
+    var unreadableCount = 0
+    var permissionErrorCount = 0
+    var excludedMountCount = 0
+    var warningsByPath: [String: String] = [:]
     var childrenByPath: [String: [DirectoryEntry]] = [:]
+
+    mutating func recordError(_ error: Error, path: String) {
+        unreadableCount += 1
+        let nsError = error as NSError
+        if (nsError.domain == NSCocoaErrorDomain && nsError.code == CocoaError.fileReadNoPermission.rawValue)
+            || (nsError.domain == NSPOSIXErrorDomain && [Int(EACCES), Int(EPERM)].contains(nsError.code)) {
+            permissionErrorCount += 1
+        }
+        if errors.count < 100 { errors.append("\(path): \(error.localizedDescription)") }
+    }
 }
 
 /// 扫描指定根目录，统计大文件、大型目录与应用残留。
@@ -18,37 +32,44 @@ nonisolated struct DiskScanner {
 
     private var homeURL: URL { fileManager.homeDirectoryForCurrentUser }
 
-    private var roots: [URL] {
-        [
-            URL(fileURLWithPath: "/Users"),
-            URL(fileURLWithPath: "/Applications"),
-            URL(fileURLWithPath: "/System/Applications"),
-            URL(fileURLWithPath: "/Library"),
-            URL(fileURLWithPath: "/opt"),
-            URL(fileURLWithPath: "/usr/local")
-        ].filter { fileManager.fileExists(atPath: $0.path) }
-    }
+    static let configuredRootPaths = ["/Users", "/Applications", "/System/Applications", "/Library", "/opt", "/usr/local"]
 
     func scan(token: ScanToken? = nil, progress: @escaping @Sendable (ScanProgress) -> Void = { _ in }) async -> ScanResult {
         let start = Date()
         let installedApps = AppInventory().apps(token: token)
         progress(ScanProgress(phase: "已读取 \(installedApps.count) 个已安装应用，启动并行分析", scannedEntries: 0, fraction: nil))
 
-        let queue = DirectoryQueue(workerCount: workerCount)
+        let identities = ScanDirectoryIdentities()
+        var initial = ScanWorkerResult()
+        let roots = Self.configuredRootPaths.compactMap { path -> QueueItem? in
+            switch identities.claim(URL(fileURLWithPath: path, isDirectory: true)) {
+            case .accepted(let item): return item
+            case .unreadable(let code) where code != ENOENT:
+                let error = NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+                initial.recordError(error, path: path)
+                initial.warningsByPath[path] = error.localizedDescription
+                return nil
+            default: return nil
+            }
+        }
+        let queue = DirectoryQueue(workerCount: workerCount, roots: roots)
         let counter = EntryCounter(limit: Int.max)
-        queue.push(roots.map { QueueItem(url: $0, stopPath: $0.deletingLastPathComponent().standardizedFileURL.path) })
 
         var merged = await withTaskGroup(of: ScanWorkerResult.self, returning: ScanWorkerResult.self) { group in
             for _ in 0..<workerCount {
                 group.addTask {
-                    self.workerScan(queue: queue, counter: counter, token: token, installedApps: installedApps, progress: progress)
+                    await self.workerScan(queue: queue, identities: identities, counter: counter, token: token, progress: progress)
                 }
             }
-            var merged = ScanWorkerResult()
+            var merged = initial
             for await result in group {
-                if token?.isCancelled == true { queue.finish(); continue }
+                if token?.isCancelled == true { await queue.finish(); continue }
                 merged.topFiles.append(contentsOf: result.topFiles)
-                merged.errors.append(contentsOf: result.errors)
+                merged.errors.append(contentsOf: result.errors.prefix(max(0, 100 - merged.errors.count)))
+                merged.unreadableCount += result.unreadableCount
+                merged.permissionErrorCount += result.permissionErrorCount
+                merged.excludedMountCount += result.excludedMountCount
+                merged.warningsByPath.merge(result.warningsByPath) { _, new in new }
                 merged.childrenByPath.merge(result.childrenByPath) { _, new in new }
                 for (path, size) in result.folderSizes {
                     if token?.isCancelled == true { break }
@@ -60,23 +81,31 @@ nonisolated struct DiskScanner {
 
         // 流式 top-K：不物化全部目录、不全量排序；
         // 受系统保护的根目录（/Users、/Applications 等）不进入可删除列表。
+        ScanDirectoryIdentities.rollUp(&merged.folderSizes, token: token)
         let home = homeURL.path
+        let installedIDs = Set(installedApps.map { $0.bundleIdentifier.lowercased() })
         var topFolders: [DiskItem] = []
         var residues: [DiskItem] = []
         for (path, size) in merged.folderSizes {
             if token?.isCancelled == true { break }
             if CleanupEngine.isProtectedPath(path, home: home) { continue }
             let url = URL(fileURLWithPath: path)
-            if topFolders.count < maxResults || size > (topFolders.last?.size ?? 0) {
-                let item = makeItem(path: url, size: size, kind: .folder, installedApps: installedApps, isResidue: false, evidence: "", isHidden: CleanMacPath.isHidden(path))
+            if size > 0 && (topFolders.count < maxResults || size > (topFolders.last?.size ?? 0)) {
+                let item = makeItem(path: url, size: size, kind: .folder, isHidden: CleanMacPath.isHidden(path))
                 consider(item, in: &topFolders)
             }
-            if isAppDataPath(url), let evidence = residueEvidence(for: url, apps: installedApps) {
-                let base = makeItem(path: url, size: size, kind: .folder, installedApps: installedApps, isResidue: false, evidence: "", isHidden: CleanMacPath.isHidden(path))
-                residues.append(DiskItem(id: base.id, name: base.name, absolutePath: base.absolutePath, path: base.path, size: base.size, sizeText: base.sizeText, source: "疑似已卸载应用残留", evidence: evidence, kind: base.kind, isResidue: true, isHidden: base.isHidden))
+            if size > 0 && (residues.count < maxResults || size > (residues.last?.size ?? 0)),
+               let evidence = Self.residueEvidence(for: url, installedIDs: installedIDs, homePath: home) {
+                consider(makeItem(path: url, size: size, kind: .folder, isHidden: CleanMacPath.isHidden(path),
+                    residueEvidence: evidence), in: &residues)
             }
         }
-        let finalFiles = merged.topFiles.sorted { $0.size > $1.size }.prefix(maxResults).map { $0 }
+        func withIdentity(_ item: DiskItem) -> DiskItem {
+            var item = item
+            item.identity = identities.identity(for: item.absolutePath)
+            return item
+        }
+        let finalFiles = Array(merged.topFiles.sorted { $0.size > $1.size }.prefix(maxResults))
         let entryCount = counter.current()
         let reachedLimit = counter.didReachLimit()
 
@@ -88,74 +117,96 @@ nonisolated struct DiskScanner {
                 return DirectoryEntry(id: entry.id, name: entry.name, path: entry.path, size: size, sizeText: CleanMacFormat.bytes(size), depth: 1, isHidden: entry.isHidden)
             }.sorted { $0.size > $1.size }
         }
-        let snapshot = DirectoryScanResult(unreadableCount: merged.errors.count, cancelled: token?.isCancelled == true, childrenByPath: merged.childrenByPath, sizesByPath: merged.folderSizes)
+        if merged.unreadableCount > 0 || merged.excludedMountCount > 0 {
+            let warning = "本次扫描有 \(merged.unreadableCount) 项无法读取，跳过 \(merged.excludedMountCount) 个卷边界。"
+            for root in roots { merged.warningsByPath[root.root] = warning }
+        }
+        let snapshot = DirectoryScanResult(unreadableCount: merged.unreadableCount, cancelled: token?.isCancelled == true,
+            childrenByPath: merged.childrenByPath, sizesByPath: merged.folderSizes, scannedEntryCount: entryCount,
+            excludedMountCount: merged.excludedMountCount, warningsByPath: merged.warningsByPath)
         return ScanResult(
             generatedAt: CleanMacFormat.timestamp(),
             duration: Date().timeIntervalSince(start),
             entryCount: entryCount,
             installedApps: installedApps,
             largestFiles: finalFiles,
-            largestFolders: topFolders,
-            residues: residues.sorted { $0.size > $1.size }.prefix(maxResults).map { $0 },
-            errors: Array(merged.errors.prefix(100)),
+            largestFolders: topFolders.map(withIdentity),
+            residues: residues.map(withIdentity),
+            errors: merged.errors,
             scanLimitReached: reachedLimit,
             cancelled: token?.isCancelled == true,
-            directorySnapshot: snapshot
+            directorySnapshot: snapshot, scanRoots: roots.map(\.root), unreadableCount: merged.unreadableCount,
+            permissionErrorCount: merged.permissionErrorCount, excludedMountCount: merged.excludedMountCount
         )
     }
 
     /// 单个并行 worker：从队列领取目录，枚举子项，子目录放回队列。
-    private func workerScan(queue: DirectoryQueue, counter: EntryCounter, token: ScanToken?, installedApps: [InstalledApp], progress: @escaping @Sendable (ScanProgress) -> Void) -> ScanWorkerResult {
+    private func workerScan(queue: DirectoryQueue, identities: ScanDirectoryIdentities, counter: EntryCounter,
+                            token: ScanToken?, progress: @escaping @Sendable (ScanProgress) -> Void) async -> ScanWorkerResult {
         var result = ScanWorkerResult()
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .isHiddenKey]
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .isHiddenKey]
+        let prefetchKeys = Array(keys)
 
         loop: while true {
             if token?.isCancelled == true {
-                queue.finish()
+                await queue.finish()
                 break
             }
-            guard let item = queue.popBlocking() else { break }
-            let directoryPath = item.url.standardizedFileURL.path
+            guard let item = await queue.pop() else { break }
+            let directoryPath = item.url.path
             result.childrenByPath[directoryPath] = []
             result.folderSizes[directoryPath, default: 0] += 0
             let children: [URL]
             do {
-                children = try fileManager.contentsOfDirectory(at: item.url, includingPropertiesForKeys: keys, options: [])
+                children = try fileManager.contentsOfDirectory(at: item.url, includingPropertiesForKeys: prefetchKeys, options: [])
             } catch {
-                result.errors.append("\(displayPath(item.url)): \(error.localizedDescription)")
+                result.recordError(error, path: displayPath(item.url))
+                result.warningsByPath[directoryPath] = error.localizedDescription
                 continue
             }
             var subdirectories: [QueueItem] = []
             for child in children {
-                if token?.isCancelled == true { queue.finish(); break loop }
+                if token?.isCancelled == true { await queue.finish(); break loop }
                 let count = counter.reserve()
                 if count < 0 {
-                    queue.finish()
+                    await queue.finish()
                     break loop
                 }
                 if count.isMultiple(of: progressInterval) {
-                    progress(ScanProgress(phase: "并行分析中（\(workerCount) 线程）", scannedEntries: count, fraction: nil))
+                    progress(ScanProgress(phase: "读取目录与文件", scannedEntries: count, fraction: nil))
                 }
                 do {
-                    let values = try child.resourceValues(forKeys: Set(keys))
+                    let values = try child.resourceValues(forKeys: keys)
                     if values.isSymbolicLink == true { continue }
                     let normalized = child.standardizedFileURL
-                    let entrySize = Int64(values.fileSize ?? 0)
-                    result.childrenByPath[directoryPath, default: []].append(DirectoryEntry(id: normalized.path, name: normalized.lastPathComponent, path: normalized.path, size: entrySize, sizeText: CleanMacFormat.bytes(entrySize), depth: 1, isHidden: values.isHidden == true, isDirectory: values.isDirectory == true))
-                    if values.isDirectory == true {
-                        subdirectories.append(QueueItem(url: child, stopPath: item.stopPath))
-                        continue
+                    let isDirectory = values.isDirectory == true
+                    if isDirectory {
+                        switch identities.claim(normalized, under: item) {
+                        case .accepted(let next): subdirectories.append(next)
+                        case .duplicate: continue
+                        case .outsideVolume: result.excludedMountCount += 1; continue
+                        case .unreadable(let code):
+                            result.recordError(NSError(domain: NSPOSIXErrorDomain, code: Int(code)), path: displayPath(normalized))
+                            continue
+                        }
                     }
-                    guard let fileSize = values.fileSize, fileSize > 0 else { continue }
-                    let size = Int64(fileSize)
-                    let diskItem = makeItem(path: child, size: size, kind: .file, installedApps: installedApps, isResidue: false, evidence: "", isHidden: values.isHidden == true)
-                    consider(diskItem, in: &result.topFiles)
-                    addSize(size, toAncestorsOf: child.deletingLastPathComponent(), stopPath: item.stopPath, sizes: &result.folderSizes)
+                    let size = isDirectory ? 0 : Int64(values.fileSize ?? 0)
+                    let sizeText = isDirectory ? "" : CleanMacFormat.bytes(size)
+                    result.childrenByPath[directoryPath, default: []].append(DirectoryEntry(id: normalized.path,
+                        name: normalized.lastPathComponent, path: normalized.path, size: size, sizeText: sizeText,
+                        depth: 1, isHidden: values.isHidden == true, isDirectory: isDirectory))
+                    result.folderSizes[directoryPath, default: 0] += size
+                    if size > 0 && (result.topFiles.count < maxResults || size > (result.topFiles.last?.size ?? 0)) {
+                        var candidate = makeItem(path: normalized, size: size, kind: .file,
+                            isHidden: values.isHidden == true, sizeText: sizeText)
+                        candidate.identity = ScanDirectoryIdentities.fileIdentity(for: normalized.path, size: size)
+                        consider(candidate, in: &result.topFiles)
+                    }
                 } catch {
-                    result.errors.append("\(displayPath(child)): \(error.localizedDescription)")
+                    result.recordError(error, path: displayPath(child))
                 }
             }
-            queue.push(subdirectories)
+            await queue.push(subdirectories)
         }
         return result
     }
@@ -163,14 +214,8 @@ nonisolated struct DiskScanner {
     /// 只保留最大的 N 个文件：未满时追加排序，满时二分定位插入，
     /// 避免每条记录都触发整段排序。
     private func consider(_ item: DiskItem, in buffer: inout [DiskItem]) {
-        if buffer.count < maxResults {
-            buffer.append(item)
-            buffer.sort { $0.size > $1.size }
-            return
-        }
-        guard item.size > (buffer.last?.size ?? 0) else { return }
         var lo = 0
-        var hi = buffer.count - 1
+        var hi = buffer.count
         while lo < hi {
             let mid = (lo + hi) / 2
             if buffer[mid].size >= item.size {
@@ -180,57 +225,36 @@ nonisolated struct DiskScanner {
             }
         }
         buffer.insert(item, at: lo)
-        buffer.removeLast()
+        if buffer.count > maxResults { buffer.removeLast() }
     }
 
-    private func addSize(_ size: Int64, toAncestorsOf directory: URL, stopPath: String, sizes: inout [String: Int64]) {
-        var current = directory.standardizedFileURL
-        while current.path != stopPath && current.path != "/" {
-            sizes[current.path, default: 0] += size
-            current.deleteLastPathComponent()
-        }
-    }
-
-    private func makeItem(path: URL, size: Int64, kind: DiskItemKind, installedApps: [InstalledApp], isResidue: Bool, evidence: String, isHidden: Bool) -> DiskItem {
+    private func makeItem(path: URL, size: Int64, kind: DiskItemKind, isHidden: Bool,
+                          sizeText: String? = nil, residueEvidence: String? = nil) -> DiskItem {
         DiskItem(
             id: path.path,
             name: path.lastPathComponent,
             absolutePath: path.path,
             path: displayPath(path),
             size: size,
-            sizeText: CleanMacFormat.bytes(size),
-            source: sourceLabel(path),
-            evidence: evidence,
+            sizeText: sizeText ?? CleanMacFormat.bytes(size),
+            source: residueEvidence == nil ? sourceLabel(path) : "待核实的应用数据",
+            evidence: residueEvidence ?? "",
             kind: kind,
-            isResidue: isResidue,
+            isResidue: residueEvidence != nil,
             isHidden: isHidden
         )
     }
 
-    private func isAppDataPath(_ path: URL) -> Bool {
-        let markers = ["Application Support", "Caches", "Containers", "Group Containers", "Logs", "Preferences", "Saved Application State"]
-        return path.pathComponents.contains(where: markers.contains)
-    }
-
-    private func residueEvidence(for path: URL, apps: [InstalledApp]) -> String? {
-        let pathText = path.path.lowercased()
-        let identifiers = path.pathComponents.filter { component in
-            component.range(of: "^(com|org|net|io|app)\\.[a-zA-Z0-9._-]+$", options: .regularExpression) != nil
-        }
-        if let identifier = identifiers.first {
-            let installed = apps.contains { $0.bundleIdentifier.caseInsensitiveCompare(identifier) == .orderedSame }
-            if !installed { return "发现 Bundle Identifier \(identifier)，但当前 /Applications 和 ~/Applications 没有对应应用" }
-        }
-
-        let generic = ["Application Support", "Caches", "Containers", "Group Containers", "Logs", "Preferences", "Saved Application State"]
-        let leaf = path.lastPathComponent
-        guard !generic.contains(leaf), !leaf.isEmpty else { return nil }
-        let appNameTokens = apps.flatMap { [$0.name.lowercased(), $0.bundleIdentifier.lowercased()] }
-        let normalizedLeaf = leaf.lowercased().replacingOccurrences(of: "-", with: " ")
-        if !appNameTokens.contains(where: { !$0.isEmpty && normalizedLeaf.contains($0) }) && pathText.contains("/library/") {
-            return "位于应用数据目录，但无法与当前已安装应用建立可靠匹配"
-        }
-        return nil
+    static func residueEvidence(for path: URL, installedIDs: Set<String>, homePath: String) -> String? {
+        let dataRoots: Set<String> = ["Application Support", "Caches", "Containers", "Group Containers", "Logs", "Preferences", "Saved Application State"]
+        let prefix = homePath + "/Library/"
+        guard path.path.hasPrefix(prefix) else { return nil }
+        let parts = path.path.dropFirst(prefix.count).split(separator: "/")
+        guard parts.count == 2, dataRoots.contains(String(parts[0])) else { return nil }
+        let identifier = path.lastPathComponent.lowercased()
+        guard identifier.range(of: "^(com|org|net|io|app)\\.[a-z0-9_-]+(\\.[a-z0-9_-]+)+$", options: .regularExpression) != nil,
+              !identifier.hasPrefix("com.apple."), !installedIDs.contains(identifier) else { return nil }
+        return "路径包含 Bundle Identifier \(identifier)，本次应用清单未匹配。请核实其用途与归属。"
     }
 
     private func sourceLabel(_ path: URL) -> String {

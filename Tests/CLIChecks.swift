@@ -109,6 +109,28 @@ struct CLIChecks {
             offset = next
         } while true
         require(seen.count == inspect["recordCount"] as! Int, "Pagination missed records")
+        var cursor: String?
+        var cursorPaths = Set<String>()
+        repeat {
+            var arguments = ["entries", "--overview", overview.path, "--limit", "2"]
+            if let cursor { arguments += ["--cursor", cursor] }
+            let page = success(try execute(cli, arguments, logs: logs))
+            for item in page["items"] as! [[String: Any]] {
+                require(cursorPaths.insert(item["path"] as! String).inserted, "Byte cursor duplicated a record")
+            }
+            cursor = page["nextCursor"] as? String
+        } while cursor != nil
+        require(cursorPaths == seen, "Byte cursor returned a different record set")
+        let first = success(try execute(cli, ["entries", "--overview", overview.path, "--limit", "1"], logs: logs))
+        let firstCursor = first["nextCursor"] as! String
+        let changedFilter = try execute(cli, ["entries", "--overview", overview.path, "--path-prefix", input.path, "--cursor", firstCursor], logs: logs)
+        require(changedFilter.status == 2, "Byte cursor accepted changed filters")
+        let alias = fixture.appendingPathComponent("input-alias")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: input)
+        for output in [input.path, alias.path, fixture.path] {
+            let overlap = try execute(cli, ["scan", "--path", input.path, "--output-root", output], logs: logs)
+            require(overlap.status != 0 && overlap.progress.isEmpty, "Scan accepted an output root overlapping its input")
+        }
         let filtered = success(try execute(cli, ["entries", "--overview", overview.path, "--path-prefix", input.appendingPathComponent("app").path], logs: logs))
         let items = filtered["items"] as! [[String: Any]]
         require(items.count == 2 && items.allSatisfy { !($0["path"] as! String).contains("/app2") }, "Path prefix leaked into neighboring directory")
@@ -120,6 +142,10 @@ struct CLIChecks {
         _ = success(try execute(cli, ["analyze", "--overview", overview.path], logs: logs))
         let findings = success(try execute(cli, ["findings", "--overview", overview.path, "--disposition", "retain"], logs: logs))
         require(!(findings["items"] as! [[String: Any]]).isEmpty, "Findings query returned no protected fixture records")
+        let firstFinding = success(try execute(cli, ["findings", "--overview", overview.path, "--limit", "1"], logs: logs))
+        _ = success(try execute(cli, ["analyze", "--overview", overview.path], logs: logs))
+        let staleCursor = try execute(cli, ["findings", "--overview", overview.path, "--cursor", firstFinding["nextCursor"] as! String], logs: logs)
+        require(staleCursor.status == 2, "Byte cursor accepted a different analysis source")
         let afterAnalysisEntries = try Data(contentsOf: overview.appendingPathComponent("entries.jsonl"))
         require(beforeAnalysisEntries == afterAnalysisEntries, "Analysis rewrote input records")
         let pointer = overview.appendingPathComponent("latest-analysis.json")

@@ -1,11 +1,62 @@
 import SwiftUI
 import AppKit
 
+enum AppManagementMode: String, CaseIterable {
+    case caches = "缓存浏览"
+    case uninstall = "应用卸载"
+}
+
+struct AppManagementView: View {
+    @ObservedObject var model: ScannerViewModel
+    @Binding var mode: AppManagementMode
+    let otherOperationInProgress: Bool
+
+    private var busy: Bool { model.isScanning || model.isCleaning || otherOperationInProgress }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Picker("应用管理", selection: $mode) {
+                    ForEach(AppManagementMode.allCases, id: \.self) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 230)
+                Spacer()
+                if mode == .caches, let snapshot = model.appCaches {
+                    Text("上次扫描 · \(snapshot.scannedAt.formatted(date: .omitted, time: .shortened))")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Button("重新扫描", systemImage: "arrow.clockwise") { model.scanAppCaches() }
+                        .disabled(!model.canBrowseAppCaches || otherOperationInProgress)
+                } else if mode == .uninstall, model.hasScannedApps {
+                    Button("重新扫描", systemImage: "arrow.clockwise") { model.scanUninstaller() }
+                        .disabled(busy)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            Divider()
+            switch mode {
+            case .caches:
+                AppCacheBrowser(model: model, busy: !model.canBrowseAppCaches || otherOperationInProgress)
+            case .uninstall:
+                UninstallerView(model: model, otherOperationInProgress: otherOperationInProgress)
+            }
+        }
+    }
+}
+
 /// 卸载器：应用列表 + 相关数据勾选卸载。
 struct UninstallerView: View {
     @ObservedObject var model: ScannerViewModel
+    var otherOperationInProgress = false
     @State private var searchText = ""
-    @State private var confirmUninstall = false
+    @State private var reviewPlan: CleanupPlan?
+    @FocusState private var searchFocused: Bool
+
+    private var busy: Bool { model.isScanning || model.isCleaning || otherOperationInProgress }
 
     private var filteredApps: [AppEntry] {
         guard !searchText.isEmpty else { return model.apps }
@@ -23,60 +74,49 @@ struct UninstallerView: View {
     }
 
     var body: some View {
-        HSplitView {
-            appList
-                .frame(minWidth: 300, idealWidth: 380, maxWidth: 480)
-            detailPane
-                .frame(minWidth: 480)
-        }
-        .navigationTitle("卸载器")
-        .task {
-            if model.apps.isEmpty && !model.isScanning {
-                model.scanUninstaller()
+        VStack(spacing: 0) {
+            if !model.hasScannedApps {
+                ContentUnavailableView {
+                    Label("扫描已安装应用", systemImage: "square.grid.2x2")
+                } description: {
+                    Text("查看应用大小和关联数据，并选择要移入废纸篓的项目。")
+                } actions: {
+                    Button("扫描已安装应用") { model.scanUninstaller() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy)
+                }
+            } else if model.apps.isEmpty {
+                ContentUnavailableView("未找到可读取的应用", systemImage: "app.dashed",
+                    description: Text("检查应用目录的访问权限后重新扫描。"))
+            } else {
+                HSplitView {
+                    appList
+                        .frame(minWidth: 210, idealWidth: 300, maxWidth: 380)
+                    detailPane
+                        .frame(minWidth: 340)
+                }
             }
         }
-        .onChange(of: model.selectedAppID) { _, newValue in
-            model.loadRelatedData(for: newValue)
+        .navigationTitle("应用管理")
+        .focusedSceneValue(\.cleanMacFind) {
+            if model.hasScannedApps { searchFocused = true }
         }
-        .confirmationDialog("确认卸载", isPresented: $confirmUninstall) {
-            Button("移入废纸篓（应用 + \(model.relatedItems.filter { model.checkedRelatedIDs.contains($0.id) }.count) 项数据）", role: .destructive) {
-                model.uninstallSelectedApp()
+        .onChange(of: searchText) {
+            if let id = model.selectedAppID, !filteredApps.contains(where: { $0.id == id }) {
+                model.selectedAppID = nil
             }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("应用及其勾选的数据会被移入废纸篓，需要时可以恢复。")
+        }
+        .sheet(item: $reviewPlan) { plan in
+            CleanupReviewSheet(model: model, plan: plan, busy: busy)
         }
     }
 
     private var appList: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                TextField("搜索名称、Bundle ID 或路径", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("清除搜索")
-                }
-                Button {
-                    model.scanUninstaller()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .help("重新读取应用")
-                .disabled(model.isScanning)
-            }
-            .padding(14)
+            BrowserSearchField(text: $searchText, prompt: "应用名称、Bundle ID 或路径", focus: $searchFocused)
+                .padding(12)
             Divider()
-            if model.apps.isEmpty {
-                ContentUnavailableView("尚未读取应用", systemImage: "app.badge.checkmark", description: Text("点击刷新按钮读取已安装应用。"))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if filteredApps.isEmpty {
+            if filteredApps.isEmpty {
                 ContentUnavailableView("没有匹配的应用", systemImage: "magnifyingglass", description: Text("换个关键词试试，或清除搜索条件。"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -96,7 +136,7 @@ struct UninstallerView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 4)
                     .tag(app.id)
                 }
                 .listStyle(.inset)
@@ -129,7 +169,6 @@ struct UninstallerView: View {
                         .textSelection(.enabled)
                 }
                 .padding(20)
-                .background(.blue.opacity(0.06))
                 Divider()
 
                 if app.isSystemApp {
@@ -145,7 +184,7 @@ struct UninstallerView: View {
                     List {
                         Section {
                             HStack {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                                Image(systemName: "app.fill").foregroundStyle(.secondary)
                                 Text("应用本体（必选）")
                                 Spacer()
                                 Text(app.sizeText).foregroundStyle(.secondary)
@@ -158,6 +197,7 @@ struct UninstallerView: View {
                                     ))
                                     .toggleStyle(.checkbox)
                                     .labelsHidden()
+                                    .disabled(busy || model.relatedDataIsShared)
                                     .accessibilityLabel(item.name)
                                     .accessibilityHint("勾选后随应用一起移入废纸篓")
                                     VStack(alignment: .leading, spacing: 3) {
@@ -177,30 +217,38 @@ struct UninstallerView: View {
                                     }
                                 }
                             }
-                            if model.relatedItems.isEmpty {
-                                Text("未发现与该应用相关的数据目录。")
+                            if model.isLoadingRelatedData {
+                                HStack {
+                                    ProgressView().controlSize(.small)
+                                    Text("正在查找关联数据…").foregroundStyle(.secondary)
+                                }
+                            } else if model.relatedItems.isEmpty {
+                                Text("未发现可读取且与 Bundle Identifier 精确匹配的数据。")
                                     .foregroundStyle(.secondary)
                             }
                         } header: {
                             Text("相关数据（\(model.relatedItems.count) 项）")
+                        } footer: {
+                            Text(model.relatedDataIsShared
+                                 ? "检测到相同 Bundle Identifier 的其他安装，关联数据保留。"
+                                 : "相关数据可能包含设置和应用资料，请按需选择。共享容器保留。")
                         }
                     }
                     .listStyle(.inset)
 
                     HStack(spacing: 14) {
-                        Label("将移除应用 + \(CleanMacFormat.bytes(selectedRelatedSize)) 相关数据", systemImage: "trash")
+                        Label("已选关联数据 \(CleanMacFormat.bytes(selectedRelatedSize))", systemImage: "checkmark.circle")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                         Spacer()
                         Button {
-                            confirmUninstall = true
+                            reviewPlan = model.uninstallPlan()
                         } label: {
-                            Label("卸载所选", systemImage: "trash")
+                            Label("复核卸载…", systemImage: "trash")
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .disabled(model.isScanning || model.isCleaning)
+                        .disabled(busy || !model.relatedDataReady)
                     }
                     .padding(16)
                     .background(.bar)

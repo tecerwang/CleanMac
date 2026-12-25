@@ -1,16 +1,51 @@
 import SwiftUI
 
 /// 应用内导航路由（纯 UI 层概念，模型层不感知）。
-nonisolated enum ScanSection: Hashable, Sendable {
-    case overview
-    case cleanup
-    case uninstaller
-    case files
-    case folders
-    case residues
-    case libraries
-    case reports
-    case filesystem(String)
+nonisolated enum ScanSection: String, CaseIterable, Identifiable, Sendable {
+    case overview = "总览"
+    case space = "空间浏览"
+    case cleanup = "智能清理"
+    case uninstaller = "应用管理"
+    case reports = "报告"
+
+    var id: Self { self }
+
+    var icon: String {
+        switch self {
+        case .overview: "gauge.with.dots.needle.33percent"
+        case .space: "internaldrive"
+        case .cleanup: "sparkles"
+        case .uninstaller: "square.grid.2x2"
+        case .reports: "doc.text.magnifyingglass"
+        }
+    }
+}
+
+nonisolated enum SpacePage: Hashable, Sendable {
+    case volumes, files, folders, residues, libraries, directory(String)
+}
+
+private struct FindInWindowKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
+extension FocusedValues {
+    var cleanMacFind: (() -> Void)? {
+        get { self[FindInWindowKey.self] }
+        set { self[FindInWindowKey.self] = newValue }
+    }
+}
+
+struct CleanMacCommands: Commands {
+    @FocusedValue(\.cleanMacFind) private var find
+
+    var body: some Commands {
+        CommandGroup(after: .textEditing) {
+            Button("查找…") { find?() }
+                .keyboardShortcut("f")
+                .disabled(find == nil)
+        }
+    }
 }
 
 /// SF Symbol 图标映射（UI 层职责，避免模型层依赖 SwiftUI）。

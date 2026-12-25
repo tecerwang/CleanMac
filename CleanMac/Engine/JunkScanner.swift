@@ -13,12 +13,16 @@ nonisolated struct JunkScanner {
     }
 
     func scan(token: ScanToken? = nil, progress: @escaping @Sendable (ScanProgress) -> Void = { _ in }) async -> [JunkCategory] {
+        let discoveredBrowserRoots = browserCacheRoots()
+        let browserParents = CleanupEngine.overlappingParents(Set(discoveredBrowserRoots.map { $0.standardizedFileURL.path }))
+        let browserRoots = discoveredBrowserRoots.filter { !browserParents.contains($0.standardizedFileURL.path) }
+        let browserPaths = Set(browserRoots.map { $0.standardizedFileURL.path })
         let specs: [(String, String, String, String, Bool, [URL])] = [
-            ("userCaches", "用户缓存", "internaldrive.fill", "~/Library/Caches 中各类应用产生的缓存，通常可以安全重建。", true, [home.appendingPathComponent("Library/Caches")]),
-            ("browserCaches", "浏览器缓存", "globe", "Safari / Chrome / Edge / Firefox 等浏览器的网页缓存。", true, browserCacheRoots()),
-            ("logs", "日志与报告", "doc.text", "~/Library/Logs 下的应用日志文件。", true, [home.appendingPathComponent("Library/Logs")]),
-            ("developerJunk", "开发垃圾", "hammer", "Xcode DerivedData、旧设备支持文件与模拟器缓存。", true, developerJunkRoots()),
-            ("trash", "废纸篓", "trash", "当前用户废纸篓中的内容。清空后无法恢复，请确认后再操作。", false, [home.appendingPathComponent(".Trash")])
+            ("userCaches", "用户缓存", "internaldrive.fill", "检查应用用途与重建成本后再选择。", false, [home.appendingPathComponent("Library/Caches")]),
+            ("browserCaches", "浏览器缓存", "globe", "已知的浏览器缓存目录。", true, browserRoots),
+            ("logs", "日志与报告", "doc.text", "可能用于故障排查和问题复现。", false, [home.appendingPathComponent("Library/Logs")]),
+            ("developerJunk", "开发缓存", "hammer", "Xcode 构建缓存、设备支持文件与模拟器缓存。", false, developerJunkRoots()),
+            ("trash", "个人废纸篓", "trash", "当前用户主目录中的废纸篓。永久删除仅处理确认清单中的项目。", false, [home.appendingPathComponent(".Trash")])
         ]
 
         var categories: [JunkCategory] = []
@@ -26,105 +30,190 @@ nonisolated struct JunkScanner {
             if token?.isCancelled == true { break }
             let (id, name, icon, detail, defaultChecked, roots) = spec
             var items: [JunkItem] = []
+            var warnings: [String] = []
             for root in roots {
                 if token?.isCancelled == true { break }
-                items += await itemsIn(root, categoryID: id, token: token)
+                let result = await itemsIn(root, categoryID: id,
+                    excluding: id == "userCaches" ? browserPaths : [], token: token)
+                items += result.items
+                warnings += result.warnings
             }
-            // 去重、排序
             var seen = Set<String>()
-            let unique = items.filter { seen.insert($0.path).inserted }.sorted { $0.size > $1.size }
-            let limited = Array(unique.prefix(maxItemsPerCategory))
-            categories.append(JunkCategory(id: id, name: name, icon: icon, detail: detail, defaultChecked: defaultChecked, items: limited))
-            progress(ScanProgress(phase: "已完成「\(name)」", scannedEntries: categories.count, fraction: Double(categories.count) / Double(specs.count)))
+            let unique = items.filter { seen.insert($0.path).inserted }.sorted {
+                $0.size == $1.size ? $0.path < $1.path : $0.size > $1.size
+            }
+            let limited = id == "trash" ? unique : Array(unique.prefix(maxItemsPerCategory))
+            if limited.count < unique.count {
+                warnings.append("显示按大小排序的前 \(limited.count) 项，共找到 \(unique.count) 项。")
+            }
+            categories.append(JunkCategory(id: id, name: name, icon: icon, detail: detail, defaultChecked: defaultChecked, items: limited, warnings: warnings))
+            progress(ScanProgress(phase: "已完成「\(name)」", scannedEntries: categories.count, fraction: Double(categories.count) / Double(specs.count + 1)))
         }
 
         // 旧下载（单独处理，默认不勾选，只统计文件）
-        categories.append(oldDownloadsCategory(token: token, progress: progress))
+        guard token?.isCancelled != true else { return [] }
+        categories.append(oldDownloadsCategory(token: token))
         progress(ScanProgress(phase: "已完成「旧下载」", scannedEntries: categories.count, fraction: 1))
         return categories
     }
 
     /// 返回 root 的直接子项（文件与目录）作为垃圾条目，
     /// 由 4 个 worker 并行计算每个子项的大小。
-    private func itemsIn(_ root: URL, categoryID: String, token: ScanToken?) async -> [JunkItem] {
-        guard fileManager.fileExists(atPath: root.path) else { return [] }
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
-        guard let children = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: keys, options: []) else { return [] }
+    private func itemsIn(_ root: URL, categoryID: String, excluding coveredRoots: Set<String>,
+                         token: ScanToken?) async -> (items: [JunkItem], warnings: [String]) {
+        let root = root.standardizedFileURL
+        guard root.resolvingSymlinksInPath().standardizedFileURL.path == root.path else {
+            return ([], ["已略过链接目录：\(displayPath(root.path))"])
+        }
+        let keys: Set<URLResourceKey> = [.fileSizeKey]
+        let listing = candidatesIn(root, covering: coveredRoots, keys: Array(keys), token: token)
+        let children = listing.urls
         let permanent = categoryID == "trash"
         let box = WorkIndex(limit: children.count)
         let taskCount = min(workerCount, max(1, children.count))
 
-        return await withTaskGroup(of: [JunkItem].self, returning: [JunkItem].self) { group in
+        return await withTaskGroup(of: (items: [JunkItem], unreadable: Int).self) { group in
             for _ in 0..<taskCount {
                 group.addTask {
                     var local: [JunkItem] = []
+                    var unreadable = 0
                     while let index = box.nextIndex(), token?.isCancelled != true {
                         let child = children[index]
-                        guard let values = try? child.resourceValues(forKeys: Set(keys)), values.isSymbolicLink != true else { continue }
+                        let path = child.standardizedFileURL.path
+                        guard let identity = CleanupFileIdentity.capture(at: path) else {
+                            unreadable += 1
+                            continue
+                        }
+                        guard permanent || !identity.isSymbolicLink else { continue }
                         let size: Int64
-                        if values.isDirectory == true {
+                        if identity.isDirectory {
                             size = DirectoryScanner().sizeOf(child, token: token)
                         } else {
-                            size = Int64(values.fileSize ?? 0)
+                            size = Int64((try? child.resourceValues(forKeys: keys).fileSize) ?? 0)
                         }
-                        guard size > 0 else { continue }
+                        guard permanent || size > 0 else { continue }
                         local.append(JunkItem(
-                            id: child.path,
-                            path: child.path,
-                            displayPath: displayPath(child.path),
+                            id: path,
+                            path: path,
+                            displayPath: displayPath(path),
                             name: child.lastPathComponent,
                             size: size,
                             sizeText: CleanMacFormat.bytes(size),
                             categoryID: categoryID,
-                            permanentDeleteOnly: permanent
+                            permanentDeleteOnly: permanent,
+                            identity: identity
                         ))
                     }
-                    return local
+                    return (local, unreadable)
                 }
             }
             var merged: [JunkItem] = []
+            var unreadable = 0
             for await local in group {
-                merged.append(contentsOf: local)
+                merged.append(contentsOf: local.items)
+                unreadable += local.unreadable
             }
-            return merged
+            var warnings = listing.warnings
+            if unreadable > 0 { warnings.append("\(displayPath(root.path)) 有 \(unreadable) 项无法读取文件标识。") }
+            return (merged, warnings)
         }
     }
 
-    private func oldDownloadsCategory(token: ScanToken?, progress: @escaping @Sendable (ScanProgress) -> Void) -> JunkCategory {
+    /// Split a general cache branch only where a dedicated browser category
+    /// owns a descendant. Keep unrelated siblings without exposing that parent.
+    private func candidatesIn(_ root: URL, covering coveredRoots: Set<String>, keys: [URLResourceKey],
+                              token: ScanToken?) -> (urls: [URL], warnings: [String]) {
+        var splitParents = Set<String>()
+        for path in coveredRoots where path.hasPrefix(root.path + "/") {
+            var parent = (path as NSString).deletingLastPathComponent
+            while parent != root.path && parent != "/" && !parent.isEmpty {
+                splitParents.insert(parent)
+                parent = (parent as NSString).deletingLastPathComponent
+            }
+        }
+
+        var pending = [root]
+        var candidates: [URL] = []
+        var warnings: [String] = []
+        while let directory = pending.popLast(), token?.isCancelled != true {
+            do {
+                let urls = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: [])
+                for url in urls {
+                    if token?.isCancelled == true { return ([], []) }
+                    let path = url.standardizedFileURL.path
+                    if coveredRoots.contains(path) { continue }
+                    if splitParents.contains(path) {
+                        if CleanupFileIdentity.capture(at: path)?.isDirectory == true { pending.append(url) }
+                    } else {
+                        candidates.append(url)
+                    }
+                }
+            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                continue
+            } catch {
+                warnings.append("无法读取 \(displayPath(directory.path))：\(error.localizedDescription)")
+            }
+        }
+        return (candidates, warnings)
+    }
+
+    private func oldDownloadsCategory(token: ScanToken?) -> JunkCategory {
         let root = home.appendingPathComponent("Downloads")
         var items: [JunkItem] = []
         let cutoff = Date().addingTimeInterval(-30 * 24 * 3600)
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         var stack = [root]
         var visited = 0
-        while let directory = stack.popLast(), visited < 100_000, items.count < maxItemsPerCategory {
+        var unreadable = 0
+        var reachedLimit = false
+        var warnings: [String] = []
+        if root.resolvingSymlinksInPath().standardizedFileURL.path != root.standardizedFileURL.path {
+            stack.removeAll()
+            warnings.append("已略过链接目录 ~/Downloads。")
+        }
+        while visited < 100_000, items.count < maxItemsPerCategory, let directory = stack.popLast() {
             if token?.isCancelled == true { break }
             let children: [URL]
             do {
                 children = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: [])
+            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                continue
             } catch {
+                unreadable += 1
                 continue
             }
             for child in children {
-                guard items.count < maxItemsPerCategory else { break }
+                if token?.isCancelled == true { break }
+                guard visited < 100_000, items.count < maxItemsPerCategory else {
+                    reachedLimit = true
+                    break
+                }
                 visited += 1
                 guard let values = try? child.resourceValues(forKeys: Set(keys)), values.isSymbolicLink != true else { continue }
                 if values.isDirectory == true {
                     stack.append(child)
                     continue
                 }
-                guard let modified = values.contentModificationDate, modified < cutoff, let size = values.fileSize, size > 0 else { continue }
+                let path = child.standardizedFileURL.path
+                guard let modified = values.contentModificationDate, modified < cutoff,
+                      let size = values.fileSize, size > 0,
+                      let identity = CleanupFileIdentity.capture(at: path), !identity.isSymbolicLink else { continue }
                 items.append(JunkItem(
-                    id: child.path,
-                    path: child.path,
-                    displayPath: displayPath(child.path),
+                    id: path,
+                    path: path,
+                    displayPath: displayPath(path),
                     name: child.lastPathComponent,
                     size: Int64(size),
                     sizeText: CleanMacFormat.bytes(Int64(size)),
                     categoryID: "oldDownloads",
-                    permanentDeleteOnly: false
+                    permanentDeleteOnly: false,
+                    identity: identity
                 ))
             }
+        }
+        if unreadable > 0 { warnings.append("有 \(unreadable) 个下载目录无法读取。") }
+        if reachedLimit || !stack.isEmpty && (visited >= 100_000 || items.count >= maxItemsPerCategory) {
+            warnings.append("已达到下载扫描上限，仅显示部分文件。")
         }
         return JunkCategory(
             id: "oldDownloads",
@@ -132,7 +221,8 @@ nonisolated struct JunkScanner {
             icon: "arrow.down.circle",
             detail: "~/Downloads 中超过 30 天未修改的文件（默认不勾选，请自行确认）。",
             defaultChecked: false,
-            items: items.sorted { $0.size > $1.size }
+            items: items.sorted { $0.size > $1.size },
+            warnings: warnings
         )
     }
 
@@ -156,7 +246,7 @@ nonisolated struct JunkScanner {
             ("Chromium", "Chromium"),
             ("Vivaldi", "Vivaldi")
         ]
-        let profileCacheDirs = ["Cache", "Code Cache", "GPUCache", "DawnCache", "Service Worker", "Feature Engagement Tracker"]
+        let profileCacheDirs = ["Cache", "Code Cache", "GPUCache", "DawnCache"]
         for (vendor, browser) in chromium {
             add(home.path + "/Library/Caches/\(vendor)/\(browser)")
             let profiles = URL(fileURLWithPath: home.path + "/Library/Application Support/\(vendor)/\(browser)")
@@ -173,7 +263,6 @@ nonisolated struct JunkScanner {
         if let profileChildren = try? fileManager.contentsOfDirectory(at: ffProfiles, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
             for profile in profileChildren where (try? profile.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
                 add(profile.path + "/cache2")
-                add(profile.path + "/storage")
             }
         }
         return roots
@@ -183,7 +272,6 @@ nonisolated struct JunkScanner {
         [
             home.appendingPathComponent("Library/Developer/Xcode/DerivedData"),
             home.appendingPathComponent("Library/Developer/Xcode/iOS DeviceSupport"),
-            home.appendingPathComponent("Library/Developer/Xcode/Archives"),
             home.appendingPathComponent("Library/Developer/CoreSimulator/Caches")
         ].filter { fileManager.fileExists(atPath: $0.path) }
     }

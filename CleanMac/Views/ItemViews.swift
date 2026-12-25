@@ -1,121 +1,229 @@
 import SwiftUI
 import AppKit
+import QuickLook
 
-/// 通用列表视图（大文件 / 大型目录 / 应用残留）。
-struct ItemListView: View {
-    let title: String
-    let subtitle: String
-    let items: [DiskItem]
-    @ObservedObject var model: ScannerViewModel
-    @State private var searchText = ""
-
-    private var filteredItems: [DiskItem] {
-        guard !searchText.isEmpty else { return items }
-        return items.filter { item in
-            item.name.localizedCaseInsensitiveContains(searchText) ||
-            item.path.localizedCaseInsensitiveContains(searchText) ||
-            item.source.localizedCaseInsensitiveContains(searchText)
-        }
-    }
+struct FileLocationActions: View {
+    let path: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(title).font(.title.bold())
-                    Text(subtitle).foregroundStyle(.secondary)
-                }
-                Spacer()
-                TextField("搜索名称、路径或来源", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 250)
-            }
-            .padding(24)
-            Divider()
-
-            if filteredItems.isEmpty {
-                ContentUnavailableView("没有发现项目", systemImage: "checkmark.circle", description: Text("扫描结果中没有匹配项。"))
-            } else {
-                List(filteredItems) { item in
-                    ItemRow(item: item, model: model)
-                }
-                .listStyle(.inset)
-            }
+        Button("在 Finder 中显示") {
+            NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "")
         }
-        .navigationTitle(title)
+        Button("复制路径") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(path, forType: .string)
+        }
     }
 }
 
-/// 磁盘条目行（含移到废纸篓操作）。
-struct ItemRow: View {
-    let item: DiskItem
-    @ObservedObject var model: ScannerViewModel
-    @State private var confirmTrash = false
-    @State private var trashResult: CleanupReport?
+struct BrowserSearchField: View {
+    @Binding var text: String
+    let prompt: String
+    let focus: FocusState<Bool>.Binding
 
     var body: some View {
-        HStack(alignment: .top, spacing: 14) {
-            Image(systemName: item.kind == .file ? "doc.fill" : "folder.fill")
-                .foregroundStyle(item.kind == .file ? .blue : .orange)
-                .frame(width: 24)
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text(item.name)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if item.isHidden {
-                        Image(systemName: "eye.slash").font(.system(size: 10)).foregroundStyle(.tertiary)
-                    }
-                    Spacer()
-                    Text(item.sizeText)
-                        .font(.system(.body, design: .monospaced))
-                        .fontWeight(.semibold)
-                        .monospacedDigit()
-                }
-                Text(item.path)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                HStack(spacing: 8) {
-                    Text(item.source).font(.caption).foregroundStyle(item.isResidue ? .pink : .secondary)
-                    if item.isResidue { Text("疑似残留").font(.caption).foregroundStyle(.pink) }
-                }
-                if !item.evidence.isEmpty {
-                    Text(item.evidence)
-                        .font(.caption)
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField(prompt, text: $text)
+                .textFieldStyle(.plain)
+                .focused(focus)
+                .onExitCommand { text = ""; focus.wrappedValue = false }
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    focus.wrappedValue = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .help(item.evidence)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(focus.wrappedValue ? Color.accentColor : Color.secondary.opacity(0.20), lineWidth: focus.wrappedValue ? 2 : 1)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct ItemListingRequest: Equatable {
+    let revision: UInt64
+    let cacheStatus: String
+    let count: Int
+    let query: String
+    let order: [KeyPathComparator<DiskItem>]
+}
+
+struct ItemListView: View {
+    let items: [DiskItem]
+    @ObservedObject var model: ScannerViewModel
+    let working: Bool
+    let emptyTitle: String
+    let emptyIcon: String
+
+    @State private var search = ""
+    @State private var sortOrder = [KeyPathComparator(\DiskItem.size, order: .reverse)]
+    @State private var selectedID: String?
+    @State private var preview: URL?
+    @State private var pendingTrash: CleanupPlan?
+    @State private var derived: [DiskItem]?
+    @FocusState private var searchFocused: Bool
+
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var customized: Bool { !query.isEmpty || sortOrder != [KeyPathComparator(\DiskItem.size, order: .reverse)] }
+    private var visible: [DiskItem] { customized ? (derived ?? []) : items }
+    private var selected: DiskItem? { visible.first { $0.id == selectedID } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !items.isEmpty {
+                HStack {
+                    Spacer()
+                    BrowserSearchField(text: $search, prompt: "搜索名称、路径或来源", focus: $searchFocused)
+                        .frame(width: 250)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+            if items.isEmpty {
+                ContentUnavailableView(emptyTitle, systemImage: emptyIcon)
+            } else if visible.isEmpty {
+                if derived == nil && customized {
+                    ProgressView("正在筛选…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView("没有匹配的项目", systemImage: "magnifyingglass",
+                                           description: Text("试试其他名称、路径或来源。"))
+                }
+            } else {
+                itemTable
+                if let item = selected {
+                    Divider()
+                    inspector(item)
                 }
             }
         }
-        .padding(.vertical, 6)
-        .contextMenu {
-            Button("在 Finder 中显示") { NSWorkspace.shared.selectFile(item.absolutePath, inFileViewerRootedAtPath: "") }
-            Button("复制路径") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(item.absolutePath, forType: .string) }
-            Divider()
-            Button("移入废纸篓…", role: .destructive) { confirmTrash = true }
+        .focusedSceneValue(\.cleanMacFind, items.isEmpty ? nil : { searchFocused = true })
+        .quickLookPreview($preview)
+        .sheet(item: $pendingTrash) { plan in
+            CleanupReviewSheet(model: model, plan: plan, busy: working)
         }
-        .confirmationDialog("确认移到废纸篓", isPresented: $confirmTrash) {
-            Button("移入废纸篓（\(item.sizeText)）", role: .destructive) {
-                model.trashSingleItem(item.absolutePath) { report in
-                    trashResult = report
+        .task(id: ItemListingRequest(revision: model.directoryRevision, cacheStatus: model.cacheStatus, count: items.count,
+                                     query: query, order: sortOrder)) {
+            await prepareListing()
+        }
+    }
+
+    private var itemTable: some View {
+        Table(visible, selection: $selectedID, sortOrder: $sortOrder) {
+            TableColumn("名称", value: \.name) { item in
+                Label(item.name, systemImage: item.kind == .file ? "doc" : "folder")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(item.absolutePath)
+            }
+            TableColumn("大小", value: \.size) { item in
+                Text(item.sizeText).monospacedDigit()
+            }
+            .width(min: 78, ideal: 100, max: 130)
+            TableColumn("来源", value: \.source) { item in
+                Text(item.source).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .width(min: 95, ideal: 135)
+        }
+        .contextMenu(forSelectionType: String.self) { ids in
+            if let item = visible.first(where: { ids.contains($0.id) }) {
+                Button("快速查看") { showPreview(item) }
+                FileLocationActions(path: item.absolutePath)
+                Divider()
+                Button("复核移除…", role: .destructive) { review(item) }
+                    .disabled(working || !canMove(item))
+            }
+        } primaryAction: { ids in
+            if let item = visible.first(where: { ids.contains($0.id) }) { showPreview(item) }
+        }
+        .onKeyPress(.space) {
+            guard let selected else { return .ignored }
+            showPreview(selected)
+            return .handled
+        }
+    }
+
+    private func inspector(_ item: DiskItem) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(item.absolutePath)
+                .font(.system(.callout, design: .monospaced))
+                .textSelection(.enabled)
+                .lineLimit(2)
+                .truncationMode(.middle)
+            if !item.evidence.isEmpty {
+                Text(item.evidence).font(.callout).foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("快速查看", systemImage: "eye") { showPreview(item) }
+                Button("在 Finder 中显示", systemImage: "folder") {
+                    NSWorkspace.shared.selectFile(item.absolutePath, inFileViewerRootedAtPath: "")
+                }
+                Spacer()
+                if item.identity == nil {
+                    Text("此记录缺少文件标识，请先刷新。").foregroundStyle(.secondary)
+                } else if !canMove(item) {
+                    Text("系统保护位置").foregroundStyle(.secondary)
+                } else {
+                    Button("复核移除…", systemImage: "trash", role: .destructive) { review(item) }
+                        .disabled(working)
                 }
             }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("\(item.name)\n\n内容会进入废纸篓，需要时可以恢复。")
+            .font(.callout)
         }
-        .alert("操作完成", isPresented: Binding(
-            get: { trashResult != nil },
-            set: { if !$0 { trashResult = nil } }
-        )) {
-            Button("好", role: .cancel) { trashResult = nil }
-        } message: {
-            if let report = trashResult {
-                Text(report.failedCount == 0 ? "已移入废纸篓，释放 \(report.freedText)。" : "部分项目移动失败：\(report.errors.first ?? "未知错误")")
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+    }
+
+    private func canMove(_ item: DiskItem) -> Bool {
+        item.identity != nil && !CleanupEngine.isProtectedPath(item.absolutePath, home: NSHomeDirectory())
+    }
+
+    private func showPreview(_ item: DiskItem) {
+        preview = URL(fileURLWithPath: item.absolutePath)
+    }
+
+    private func review(_ item: DiskItem) {
+        guard !working, canMove(item) else { return }
+        pendingTrash = model.diskItemPlan(item)
+    }
+
+    private func prepareListing() async {
+        guard customized else { derived = nil; return }
+        let items = items
+        let query = query
+        let sortOrder = sortOrder
+        if !query.isEmpty {
+            try? await Task.sleep(for: .milliseconds(160))
+        }
+        guard !Task.isCancelled else { return }
+        let worker = Task.detached(priority: .userInitiated) {
+            let matches = query.isEmpty ? items : items.filter {
+                $0.name.localizedCaseInsensitiveContains(query) ||
+                    $0.path.localizedCaseInsensitiveContains(query) ||
+                    $0.source.localizedCaseInsensitiveContains(query)
             }
+            return matches.sorted(using: sortOrder)
         }
+        let filtered = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        guard !Task.isCancelled else { return }
+        derived = filtered
     }
 }
